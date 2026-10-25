@@ -151,6 +151,14 @@ public enum CurrentClassExtractor {
         return nil
     }
 
+    public static func extractSchoolYear(from text: String?) -> String? {
+        guard let text = ValueNormalizer.optionalText(text),
+              let expression = try? NSRegularExpression(pattern: #"(20[0-9]{2})(?:年|级)"#),
+              let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+
     static func titleCandidate(from rows: [[String]], beforeHeaderIndex: Int) -> String? {
         guard beforeHeaderIndex > 0 else { return nil }
         let candidates = rows.prefix(beforeHeaderIndex).compactMap { row -> String? in
@@ -174,6 +182,7 @@ public struct ParsedImportDocument: Sendable {
     public let sourceFilename: String?
     public let tableTitle: String?
     public let currentClassName: String?
+    public let schoolYear: String?
     public let sourceHash: String
     public let headers: [String]
     public let rows: [[String]]
@@ -194,6 +203,7 @@ public struct ParsedImportDocument: Sendable {
         self.tableTitle = cleanedTitle
         self.currentClassName = ValueNormalizer.optionalText(currentClassName)
             ?? CurrentClassExtractor.extract(from: cleanedTitle ?? cleanedFilename)
+        self.schoolYear = CurrentClassExtractor.extractSchoolYear(from: cleanedTitle ?? cleanedFilename)
         self.sourceHash = sourceHash
         self.headers = headers
         self.rows = rows
@@ -298,5 +308,254 @@ public enum ImportError: LocalizedError, Equatable, Sendable {
         case .invalidTableStructure(let reason): "表格结构无法识别：\(reason)"
         case .cannotCommitPreview: "导入预览中存在阻塞性的字段映射问题。"
         }
+    }
+}
+
+public enum GradeImportField: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case studentID
+    case studentNumber
+    case name
+    case score
+    case status
+    case comment
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .studentID: "学生内部ID"
+        case .studentNumber: "学号"
+        case .name: "学生姓名"
+        case .score: "成绩"
+        case .status: "状态"
+        case .comment: "备注"
+        }
+    }
+}
+
+public struct GradeImportMapping: Codable, Equatable, Sendable {
+    public var sourceToField: [String: GradeImportField]
+
+    public init(sourceToField: [String: GradeImportField] = [:]) {
+        self.sourceToField = sourceToField
+    }
+
+    public func field(for sourceColumn: String) -> GradeImportField? {
+        sourceToField[sourceColumn]
+    }
+
+    public mutating func set(_ field: GradeImportField?, for sourceColumn: String) {
+        if let field {
+            sourceToField[sourceColumn] = field
+        } else {
+            sourceToField.removeValue(forKey: sourceColumn)
+        }
+    }
+
+    public func sourceColumns(for field: GradeImportField) -> [String] {
+        sourceToField.filter { $0.value == field }.map(\.key).sorted()
+    }
+}
+
+public struct GradeImportAliasDictionary: Sendable {
+    public var aliases: [GradeImportField: [String]]
+
+    public init(aliases: [GradeImportField: [String]]? = nil) {
+        self.aliases = aliases ?? Self.defaultAliases
+    }
+
+    public func proposedMapping(for headers: [String]) -> GradeImportMapping {
+        var mapping = GradeImportMapping()
+        for header in headers {
+            let normalized = ValueNormalizer.normalizedHeader(header)
+            let matches = aliases.filter { _, values in
+                values.contains { ValueNormalizer.normalizedHeader($0) == normalized }
+            }.map(\.key)
+            if matches.count == 1, let field = matches.first {
+                mapping.set(field, for: header)
+            }
+        }
+        return mapping
+    }
+
+    public func identityRole(for header: String) -> GradeIdentityField? {
+        let components = header.split(separator: "/").map(String.init)
+        let normalizedCandidates = (components + [header]).map(ValueNormalizer.normalizedHeader)
+        let identityAliases: [(GradeIdentityField, [String])] = [
+            (.studentID, Self.defaultAliases[.studentID] ?? []),
+            (.studentNumber, Self.defaultAliases[.studentNumber] ?? []),
+            (.name, (Self.defaultAliases[.name] ?? []) + ["学生名称"]),
+            (.className, ["班级", "班名", "行政班", "所在班级", "class", "class_name"])
+        ]
+        let matches = identityAliases.filter { field, aliases in
+            let exactAlias = aliases.contains { alias in normalizedCandidates.contains(ValueNormalizer.normalizedHeader(alias)) }
+            guard field == .name else { return exactAlias }
+            let studentNameLike = normalizedCandidates.contains { candidate in
+                candidate.contains("姓名")
+                    && !["家长", "联系人", "监护人", "父亲", "母亲"].contains(where: { candidate.contains($0) })
+            }
+            return exactAlias || studentNameLike
+        }
+        return matches.count == 1 ? matches.first?.0 : nil
+    }
+
+    public static let defaultAliases: [GradeImportField: [String]] = [
+        .studentID: ["student_id", "学生ID", "学生标识", "学生内部ID"],
+        .studentNumber: ["学号", "学籍号", "学生学号", "编号", "student number", "student_number"],
+        .name: ["姓名", "学生姓名", "学生", "name"],
+        .score: ["成绩", "分数", "得分", "score", "score_value"],
+        .status: ["状态", "成绩状态", "考勤状态", "score status", "score_status"],
+        .comment: ["备注", "评语", "说明", "comment", "备注说明"]
+    ]
+}
+
+public enum GradeImportMode: String, CaseIterable, Codable, Hashable, Sendable {
+    case create
+    case update
+
+    public var displayName: String {
+        switch self {
+        case .create: "创建新测验"
+        case .update: "更新已有测验"
+        }
+    }
+}
+
+public struct NormalizedGradeImportRow: Codable, Equatable, Sendable {
+    public let rowNumber: Int
+    public let studentID: String?
+    public let studentNumber: String?
+    public let name: String?
+    public let scoreValue: Double?
+    public let scoreStatus: ScoreStatus?
+    public let comment: String?
+
+    public init(rowNumber: Int, studentID: String? = nil, studentNumber: String? = nil, name: String? = nil, scoreValue: Double? = nil, scoreStatus: ScoreStatus? = nil, comment: String? = nil) {
+        self.rowNumber = rowNumber
+        self.studentID = studentID
+        self.studentNumber = studentNumber
+        self.name = name
+        self.scoreValue = scoreValue
+        self.scoreStatus = scoreStatus
+        self.comment = comment
+    }
+
+    public var hasScoreValue: Bool { scoreValue != nil || scoreStatus == .absent || scoreStatus == .exempt }
+}
+
+public struct GradeImportPreview: Identifiable, Sendable {
+    public let id: String
+    public let document: ParsedImportDocument
+    public let mapping: GradeImportMapping
+    public let classID: String
+    public let className: String?
+    public let assessmentID: String?
+    public let assessmentTitle: String
+    public let assessmentDate: String?
+    public let maximumScore: Double
+    public let mode: GradeImportMode
+    public let acceptedRows: [NormalizedGradeImportRow]
+    public let issues: [ImportIssue]
+    public let strictMatching: Bool
+
+    public init(document: ParsedImportDocument, mapping: GradeImportMapping, classID: String, className: String? = nil, assessmentID: String? = nil, assessmentTitle: String, assessmentDate: String? = nil, maximumScore: Double = 100, mode: GradeImportMode, acceptedRows: [NormalizedGradeImportRow], issues: [ImportIssue], strictMatching: Bool) {
+        self.id = document.sourceHash + "-" + classID + "-" + (assessmentID ?? mode.rawValue)
+        self.document = document
+        self.mapping = mapping
+        self.classID = classID
+        self.className = className
+        self.assessmentID = assessmentID
+        self.assessmentTitle = assessmentTitle
+        self.assessmentDate = assessmentDate
+        self.maximumScore = maximumScore
+        self.mode = mode
+        self.acceptedRows = acceptedRows
+        self.issues = issues
+        self.strictMatching = strictMatching
+    }
+
+    public var rejectedRowNumbers: [Int] { Array(Set(issues.compactMap(\.rowNumber))).sorted() }
+    public var rejectedRowCount: Int { rejectedRowNumbers.count }
+    public var hasBlockingIssue: Bool { issues.contains { $0.rowNumber == nil && $0.isBlocking } }
+    public var canCommit: Bool { !acceptedRows.isEmpty && !hasBlockingIssue }
+
+    public func addingIssues(_ additionalIssues: [ImportIssue]) -> GradeImportPreview {
+        guard !additionalIssues.isEmpty else { return self }
+        let rejectedRows = Set(additionalIssues.compactMap(\.rowNumber))
+        return GradeImportPreview(
+            document: document,
+            mapping: mapping,
+            classID: classID,
+            className: className,
+            assessmentID: assessmentID,
+            assessmentTitle: assessmentTitle,
+            assessmentDate: assessmentDate,
+            maximumScore: maximumScore,
+            mode: mode,
+            acceptedRows: acceptedRows.filter { !rejectedRows.contains($0.rowNumber) },
+            issues: issues + additionalIssues,
+            strictMatching: strictMatching
+        )
+    }
+}
+
+public struct GradeImportRequest: Sendable {
+    public let sourceFilename: String?
+    public let sourceHash: String
+    public let classID: String
+    public let assessmentID: String?
+    public let assessmentTitle: String
+    public let assessmentDate: String?
+    public let maximumScore: Double
+    public let mode: GradeImportMode
+    public let rows: [NormalizedGradeImportRow]
+    public let rejectedRowCount: Int
+
+    public init(sourceFilename: String?, sourceHash: String, classID: String, assessmentID: String?, assessmentTitle: String, assessmentDate: String? = nil, maximumScore: Double = 100, mode: GradeImportMode, rows: [NormalizedGradeImportRow], rejectedRowCount: Int) {
+        self.sourceFilename = sourceFilename
+        self.sourceHash = sourceHash
+        self.classID = classID
+        self.assessmentID = assessmentID
+        self.assessmentTitle = assessmentTitle
+        self.assessmentDate = assessmentDate
+        self.maximumScore = maximumScore
+        self.mode = mode
+        self.rows = rows
+        self.rejectedRowCount = rejectedRowCount
+    }
+}
+
+public struct GradeImportResult: Identifiable, Codable, Equatable, Sendable {
+    public let importID: String
+    public let assessmentID: String
+    public let assessmentIDs: [String]
+    public let sourceFilename: String?
+    public let sourceHash: String
+    public let insertedCount: Int
+    public let updatedCount: Int
+    public let skippedCount: Int
+    public let rejectedCount: Int
+    public let reviewedRowNumbers: [Int]
+
+    public var id: String { importID }
+
+    public init(importID: String, assessmentID: String, sourceFilename: String?, sourceHash: String, insertedCount: Int, updatedCount: Int, skippedCount: Int = 0, rejectedCount: Int, reviewedRowNumbers: [Int] = [], assessmentIDs: [String]? = nil) {
+        self.importID = importID
+        self.assessmentID = assessmentID
+        self.assessmentIDs = assessmentIDs ?? [assessmentID]
+        self.sourceFilename = sourceFilename
+        self.sourceHash = sourceHash
+        self.insertedCount = insertedCount
+        self.updatedCount = updatedCount
+        self.skippedCount = skippedCount
+        self.rejectedCount = rejectedCount
+        self.reviewedRowNumbers = reviewedRowNumbers
+    }
+
+    private enum CodingKeys: String, CodingKey { case importID, assessmentID, assessmentIDs, sourceFilename, sourceHash, insertedCount, updatedCount, skippedCount, rejectedCount, reviewedRowNumbers }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let assessmentID = try values.decode(String.self, forKey: .assessmentID)
+        self.init(importID: try values.decode(String.self, forKey: .importID), assessmentID: assessmentID, sourceFilename: try values.decodeIfPresent(String.self, forKey: .sourceFilename), sourceHash: try values.decode(String.self, forKey: .sourceHash), insertedCount: try values.decode(Int.self, forKey: .insertedCount), updatedCount: try values.decode(Int.self, forKey: .updatedCount), skippedCount: try values.decodeIfPresent(Int.self, forKey: .skippedCount) ?? 0, rejectedCount: try values.decode(Int.self, forKey: .rejectedCount), reviewedRowNumbers: try values.decodeIfPresent([Int].self, forKey: .reviewedRowNumbers) ?? [], assessmentIDs: try values.decodeIfPresent([String].self, forKey: .assessmentIDs))
     }
 }

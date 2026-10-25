@@ -2,6 +2,53 @@ import Foundation
 import ZIPFoundation
 
 public enum XLSXParser {
+    /// Decodes every worksheet without choosing or filtering a table region.
+    /// Cell addresses and merged ranges remain in their workbook coordinates.
+    public static func decodeWorksheets(data: Data) throws -> [RawWorksheet] {
+        let archive: Archive
+        do { archive = try Archive(data: data, accessMode: .read) }
+        catch { throw ImportError.invalidTableStructure("无法打开 XLSX 压缩包。") }
+        let sharedStrings = try readSharedStrings(from: archive)
+        let workbookData = try readEntry(named: "xl/workbook.xml", from: archive)
+        let sheetDefinitions = try parseWorkbook(workbookData)
+        var relationships: [String: String] = [:]
+        if let relationshipData = try? readEntry(named: "xl/_rels/workbook.xml.rels", from: archive) {
+            relationships = (try? parseRelationships(relationshipData)) ?? [:]
+        }
+
+        var worksheets: [RawWorksheet] = []
+        var seenPaths = Set<String>()
+        for sheet in sheetDefinitions {
+            guard let target = relationships[sheet.relationshipID] else { continue }
+            let path = normalizedWorksheetPath(target)
+            guard seenPaths.insert(path).inserted else { continue }
+            let parsed = try parseWorksheet(try readEntry(named: path, from: archive), sharedStrings: sharedStrings)
+            let cells = rawCells(from: parsed)
+            worksheets.append(RawWorksheet(id: sheet.id, displayName: sheet.name, cells: cells, mergedRanges: parsed.mergedRanges))
+        }
+        if worksheets.isEmpty {
+            for entry in archive where entry.path.hasPrefix("xl/worksheets/") && entry.path.hasSuffix(".xml") {
+                guard seenPaths.insert(entry.path).inserted else { continue }
+                let parsed = try parseWorksheet(try readEntry(named: entry.path, from: archive), sharedStrings: sharedStrings)
+                let id = entry.path
+                worksheets.append(RawWorksheet(id: id, displayName: entry.path.components(separatedBy: "/").last ?? id, cells: rawCells(from: parsed), mergedRanges: parsed.mergedRanges))
+            }
+        }
+        guard !worksheets.isEmpty else { throw ImportError.invalidTableStructure("XLSX 文件中没有可读取的工作表。") }
+        return worksheets
+    }
+
+    private static func rawCells(from parsed: (rows: [[String]], rowNumbers: [Int], mergedRanges: [MergedCellRange], cellTypes: [[Int: String]])) -> [RawCell] {
+        var cells: [RawCell] = []
+        for (rowIndex, values) in parsed.rows.enumerated() {
+            let sourceRow = parsed.rowNumbers.indices.contains(rowIndex) ? parsed.rowNumbers[rowIndex] : rowIndex + 1
+            for (column, value) in values.enumerated() where !value.isEmpty {
+                cells.append(RawCell(row: sourceRow, column: column + 1, value: value))
+            }
+        }
+        return cells
+    }
+
     public static func parse(data: Data) throws -> (headers: [String], rows: [[String]], headerRowNumber: Int, tableTitle: String?) {
         let archive: Archive
         do {
@@ -229,6 +276,8 @@ public enum XLSXParser {
     }
 
     private struct WorkbookSheet {
+        let id: String
+        let name: String
         let relationshipID: String
     }
 
@@ -303,7 +352,9 @@ public enum XLSXParser {
             guard XLSXParser.localName(elementName) == "sheet" else { return }
             if let relationshipID = XLSXParser.attribute(named: "r:id", in: attributeDict)
                 ?? XLSXParser.attribute(named: "id", in: attributeDict) {
-                sheets.append(WorkbookSheet(relationshipID: relationshipID))
+                let sheetID = XLSXParser.attribute(named: "sheetId", in: attributeDict) ?? relationshipID
+                let name = XLSXParser.attribute(named: "name", in: attributeDict) ?? "工作表\(sheets.count + 1)"
+                sheets.append(WorkbookSheet(id: sheetID, name: name, relationshipID: relationshipID))
             }
         }
     }
@@ -341,6 +392,7 @@ public enum XLSXParser {
         private var isReadingCellValue = false
 
         fileprivate var typesForRows: [Int: [Int: String]] = [:]
+        fileprivate var mergedRanges: [MergedCellRange] = []
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                     qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
@@ -357,6 +409,11 @@ public enum XLSXParser {
                 }
             case "v", "t":
                 if currentColumn != nil { isReadingCellValue = true }
+            case "mergeCell":
+                if let reference = XLSXParser.attribute(named: "ref", in: attributeDict),
+                   let range = Self.mergedRange(from: reference) {
+                    mergedRanges.append(range)
+                }
             default:
                 break
             }
@@ -407,12 +464,26 @@ public enum XLSXParser {
             }
             return foundLetter ? value - 1 : nil
         }
+
+        private static func mergedRange(from reference: String) -> MergedCellRange? {
+            let parts = reference.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let first = address(from: String(parts[0])), let last = address(from: String(parts[1])) else { return nil }
+            return MergedCellRange(firstRow: first.row, firstColumn: first.column, lastRow: last.row, lastColumn: last.column)
+        }
+
+        private static func address(from reference: String) -> (row: Int, column: Int)? {
+            let letters = String(reference.prefix { $0.isLetter })
+            let digits = String(reference.dropFirst(letters.count))
+            guard let zeroBasedColumn = columnIndex(from: letters), let row = Int(digits), row > 0 else { return nil }
+            return (row, zeroBasedColumn + 1)
+        }
     }
 
     private static func parseWorksheet(
         _ data: Data,
         sharedStrings: [String]
-    ) throws -> (rows: [[String]], rowNumbers: [Int]) {
+    ) throws -> (rows: [[String]], rowNumbers: [Int], mergedRanges: [MergedCellRange], cellTypes: [[Int: String]]) {
         let delegate = WorksheetXMLParser()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
@@ -421,7 +492,7 @@ public enum XLSXParser {
         }
 
         let maxColumn = delegate.rows.flatMap { $0.keys }.max() ?? -1
-        guard maxColumn >= 0 else { return ([], []) }
+        guard maxColumn >= 0 else { return ([], [], delegate.mergedRanges, []) }
         let rows = delegate.rows.enumerated().map { rowIndex, row in
             (0...maxColumn).map { column in
                 guard let raw = row[column] else { return "" }
@@ -433,6 +504,6 @@ public enum XLSXParser {
                 return raw
             }
         }
-        return (rows, delegate.rowNumbers)
+        return (rows, delegate.rowNumbers, delegate.mergedRanges, delegate.rows.indices.map { delegate.typesForRows[$0] ?? [:] })
     }
 }

@@ -66,7 +66,7 @@ public enum CSVParser {
         return hasName && hasIdentity
     }
 
-    private static func decode(_ data: Data) -> String? {
+    static func decode(_ data: Data) -> String? {
         if let value = String(data: data, encoding: .utf8) {
             return value
         }
@@ -79,7 +79,7 @@ public enum CSVParser {
         return nil
     }
 
-    private static func parseRecords(_ text: String) throws -> [[String]] {
+    static func parseRecords(_ text: String, preserveBlankRecords: Bool = false) throws -> [[String]] {
         var records: [[String]] = []
         var record: [String] = []
         var field = ""
@@ -114,7 +114,7 @@ public enum CSVParser {
                     }
                     record.append(field)
                     field = ""
-                    if !(record.count == 1 && record[0].isEmpty) {
+                    if preserveBlankRecords || !(record.count == 1 && record[0].isEmpty) {
                         records.append(record)
                     }
                     record = []
@@ -126,6 +126,9 @@ public enum CSVParser {
         }
         if inQuotes {
             throw ImportError.invalidTableStructure("CSV 引号没有正确闭合。")
+        }
+        if preserveBlankRecords, records.last?.count == 1, records.last?.first == "" {
+            records.removeLast()
         }
         return records
     }

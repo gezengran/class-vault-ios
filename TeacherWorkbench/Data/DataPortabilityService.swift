@@ -61,7 +61,7 @@ public final class BackupService: DataBackupService, @unchecked Sendable {
             appVersion: Self.appVersion,
             databaseSchemaVersion: try database.databaseSchemaVersion(),
             content: BackupContent(
-                modules: [.students, .contacts],
+                modules: [.students, .contacts, .grades, .exams],
                 history: true,
                 attachments: false
             ),
@@ -143,8 +143,13 @@ public final class BackupService: DataBackupService, @unchecked Sendable {
             )
         } catch let error as BackupError {
             throw error
-        } catch {
+        } catch DatabaseError.keyRejected {
             throw BackupError.wrongPassword
+        } catch let error as DatabaseError {
+            _ = error
+            throw BackupError.validationFailed
+        } catch {
+            throw BackupError.validationFailed
         }
     }
 
@@ -327,7 +332,29 @@ public final class ExportService: DataExportService, @unchecked Sendable {
         request: GradeExportRequest,
         destination: URL
     ) throws -> ExportResult {
-        throw BackupError.unsupportedModules([DataModule.grades.displayName])
+        guard let gradeSource = source as? any GradeRepository else {
+            throw BackupError.unsupportedModules([DataModule.grades.displayName])
+        }
+        let classes = try gradeSource.listClasses().filter { schoolClass in
+            guard let requestedClass = ValueNormalizer.optionalText(request.filters.className) else { return true }
+            return schoolClass.name == requestedClass
+        }
+        let gradebooks = try classes.map { try gradeSource.classGradebook(classID: $0.id) }
+        let rows = makeGradeRows(gradebooks: gradebooks, filters: request.filters)
+        let data: Data
+        switch request.format {
+        case .csv:
+            data = Data(makeCSV(rows).utf8)
+        case .xlsx:
+            data = try XLSXExportWriter.makeWorkbook(rows: rows)
+        case .json:
+            data = try JSONEncoder.portabilityEncoder.encode(GradeExportPayload(exportFormat: "classvault-grade-export", exportVersion: 3, createdAt: ISO8601DateFormatter().string(from: Date()), gradebooks: gradebooks))
+        }
+
+        try prepareDestination(destination)
+        try data.write(to: destination, options: [.atomic])
+        try? fileManager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: destination.path)
+        return ExportResult(outputURL: destination, format: request.format, modules: [.grades], rowCount: request.format == .json ? gradebooks.reduce(0) { $0 + $1.students.count } : rows.count, byteCount: data.count)
     }
 
     public func exportDataset(
@@ -335,6 +362,13 @@ public final class ExportService: DataExportService, @unchecked Sendable {
         destination: URL
     ) throws -> ExportResult {
         guard request.modules.isEmpty == false else { throw BackupError.unsupportedModules(["未选择数据范围"]) }
+
+        if request.modules == [.grades] {
+            return try exportGrades(
+                request: GradeExportRequest(filters: request.filters, format: request.format),
+                destination: destination
+            )
+        }
 
         let supportedModules: Set<DataModule> = [.students, .contacts]
         let unsupported = request.modules.subtracting(supportedModules)
@@ -437,6 +471,44 @@ public final class ExportService: DataExportService, @unchecked Sendable {
         return rows
     }
 
+    private func makeGradeRows(gradebooks: [ClassGradebook], filters: ExportFilters) -> [[String]] {
+        var rows = [["考试名称", "姓名", "成绩", "学科", "班名次", "班名次范围", "校名次", "校名次范围"]]
+        for gradebook in gradebooks {
+            for student in gradebook.students where filters.studentIDs.isEmpty || filters.studentIDs.contains(student.student.id) {
+                for (index, assessment) in gradebook.assessments.enumerated() {
+                    guard student.scores.indices.contains(index) else { continue }
+                    let cell = student.scores[index]
+                    guard cell.scoreValue != nil || cell.scoreStatus == .absent || cell.scoreStatus == .exempt || cell.classRank != nil || cell.schoolRank != nil else { continue }
+                    rows.append([
+                        ValueNormalizer.optionalText(assessment.examTitle) ?? assessment.title,
+                        student.student.name,
+                        exportScore(cell),
+                        ValueNormalizer.optionalText(assessment.subject) ?? (assessment.kind == .total ? "总分" : ""),
+                        cell.classRank.map(String.init) ?? "",
+                        cell.classRank == nil ? "" : cell.classRankScope.displayName,
+                        cell.schoolRank.map(String.init) ?? "",
+                        cell.schoolRank == nil ? "" : cell.schoolRankScope.displayName
+                    ])
+                }
+            }
+        }
+        return rows
+    }
+
+    private func exportScore(_ cell: GradebookCell) -> String {
+        switch cell.scoreStatus {
+        case .absent: return "缺考"
+        case .exempt: return "免考"
+        case .scored: return cell.displayValue
+        case .unscored: return ""
+        case .none: return ""
+        }
+    }
+
+    private func formatScore(_ value: Double) -> String {
+        value.rounded() == value ? String(Int(value)) : String(value)
+    }
+
     private func makeCSV(_ rows: [[String]]) -> String {
         rows.map { row in row.map(escapeCSV).joined(separator: ",") }.joined(separator: "\n") + "\n"
     }
@@ -480,6 +552,13 @@ private struct ExportPayload: Codable, Sendable {
     let modules: [DataModule]
     let students: [ExportStudentRecord]
     let contacts: [ExportContactRecord]
+}
+
+private struct GradeExportPayload: Codable, Sendable {
+    let exportFormat: String
+    let exportVersion: Int
+    let createdAt: String
+    let gradebooks: [ClassGradebook]
 }
 
 private enum PasswordKeyDerivation {

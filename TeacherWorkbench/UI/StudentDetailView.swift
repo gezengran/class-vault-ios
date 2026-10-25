@@ -95,6 +95,7 @@ struct StudentDetailView: View {
             VStack(alignment: .leading, spacing: 18) {
                 studentHero(details)
                 studentInformation(details)
+                gradeHistorySection(details)
                 contactsSection(details)
             }
             .frame(maxWidth: 720)
@@ -217,6 +218,63 @@ struct StudentDetailView: View {
                             onEdit: { beginEditing(contact) },
                             onArchive: { pendingArchiveID = contact.id }
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    private func gradeHistorySection(_ details: StudentDetails) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeading(
+                "成绩记录",
+                subtitle: details.gradeHistory.isEmpty ? "还没有成绩记录" : "共 \(details.gradeHistory.count) 条成绩记录"
+            )
+
+            if details.gradeHistory.isEmpty {
+                AppCard {
+                    Label("导入成绩后，会按测验日期显示在这里。", systemImage: "chart.bar.xaxis")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(details.gradeHistory) { item in
+                        AppCard {
+                            HStack(spacing: 12) {
+                                Image(systemName: item.scoreStatus == .scored ? "checkmark.circle.fill" : "calendar.badge.exclamationmark")
+                                    .font(.title3)
+                                    .foregroundStyle(item.scoreStatus == .scored ? AppTheme.success : AppTheme.warning)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.examTitle ?? item.subject ?? item.title)
+                                        .font(.headline.weight(.semibold))
+                                    if item.examTitle != nil || (item.subject != nil && item.subject != item.title) {
+                                        Text(item.kind == .total ? "总分" : item.subject ?? item.title)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let date = item.assessmentDate {
+                                        Text(date)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    let ranks = [item.classRank.map { "班\(item.classRankScope.displayName) \($0)" }, item.schoolRank.map { "校\(item.schoolRankScope.displayName) \($0)" }].compactMap { $0 }.joined(separator: " · ")
+                                    if !ranks.isEmpty {
+                                        Text(ranks).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    if let comment = item.comment {
+                                        Text(comment)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Text(item.displayScore)
+                                    .font(.headline.weight(.bold))
+                                    .foregroundStyle(AppTheme.accent)
+                            }
+                        }
                     }
                 }
             }

@@ -11,10 +11,18 @@ struct RootView: View {
             } else if !container.isUnlocked {
                 LockView()
             } else if let repository = container.repository {
-                StudentListView(
-                    repository: repository,
-                    portabilityService: repository.dataPortabilityService
-                )
+                TabView {
+                    StudentListView(
+                        repository: repository,
+                        portabilityService: repository.dataPortabilityService
+                    )
+                    .tabItem { Label("学生", systemImage: "person.3.fill") }
+                    .accessibilityIdentifier("students-tab")
+
+                    GradesView(repository: repository, portabilityService: repository.dataPortabilityService)
+                        .tabItem { Label("成绩", systemImage: "chart.bar.doc.horizontal") }
+                        .accessibilityIdentifier("grades-tab")
+                }
             } else {
                 StartupErrorView(message: "本地加密存储无法初始化。")
             }

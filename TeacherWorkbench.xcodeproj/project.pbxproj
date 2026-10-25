@@ -42,6 +42,12 @@
 		A10000000000000000000133 /* Data/PortabilityModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000232 /* Data/PortabilityModels.swift */; };
 		A10000000000000000000134 /* Data/DataPortabilityService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000233 /* Data/DataPortabilityService.swift */; };
 		A10000000000000000000135 /* UI/DataPrivacyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000234 /* UI/DataPrivacyView.swift */; };
+		A10000000000000000000136 /* Import/GradeImportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000236 /* Import/GradeImportService.swift */; };
+		A10000000000000000000137 /* UI/GradesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000237 /* UI/GradesView.swift */; };
+		A10000000000000000000138 /* Import/GradePipelineModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000238 /* Import/GradePipelineModels.swift */; };
+		A10000000000000000000139 /* Import/RawWorkbookDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000239 /* Import/RawWorkbookDecoder.swift */; };
+		A10000000000000000000140 /* Import/GradeImportPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000240 /* Import/GradeImportPipeline.swift */; };
+		A10000000000000000000141 /* UI/GradeImportWizardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000241 /* UI/GradeImportWizardView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -90,6 +96,12 @@
 		A10000000000000000000233 /* Data/DataPortabilityService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Data/DataPortabilityService.swift; sourceTree = "<group>"; };
 		A10000000000000000000234 /* UI/DataPrivacyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UI/DataPrivacyView.swift; sourceTree = "<group>"; };
 		A10000000000000000000235 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000000000000000000236 /* Import/GradeImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/GradeImportService.swift; sourceTree = "<group>"; };
+		A10000000000000000000237 /* UI/GradesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UI/GradesView.swift; sourceTree = "<group>"; };
+		A10000000000000000000238 /* Import/GradePipelineModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/GradePipelineModels.swift; sourceTree = "<group>"; };
+		A10000000000000000000239 /* Import/RawWorkbookDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/RawWorkbookDecoder.swift; sourceTree = "<group>"; };
+		A10000000000000000000240 /* Import/GradeImportPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Import/GradeImportPipeline.swift; sourceTree = "<group>"; };
+		A10000000000000000000241 /* UI/GradeImportWizardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UI/GradeImportWizardView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -151,6 +163,10 @@
 				A10000000000000000000210 /* Import/ImportModels.swift */,
 				A10000000000000000000211 /* Import/ImportService.swift */,
 				A10000000000000000000212 /* Import/XLSXParser.swift */,
+				A10000000000000000000236 /* Import/GradeImportService.swift */,
+				A10000000000000000000238 /* Import/GradePipelineModels.swift */,
+				A10000000000000000000239 /* Import/RawWorkbookDecoder.swift */,
+				A10000000000000000000240 /* Import/GradeImportPipeline.swift */,
 				A10000000000000000000213 /* Security/DatabaseKeyStore.swift */,
 				A10000000000000000000214 /* Services/AuthenticationService.swift */,
 				A10000000000000000000215 /* Services/PhoneCallService.swift */,
@@ -163,6 +179,8 @@
 				A10000000000000000000222 /* UI/ViewModels.swift */,
 				A10000000000000000000230 /* UI/DesignSystem.swift */,
 				A10000000000000000000234 /* UI/DataPrivacyView.swift */,
+				A10000000000000000000237 /* UI/GradesView.swift */,
+				A10000000000000000000241 /* UI/GradeImportWizardView.swift */,
 				A10000000000000000000235 /* Info.plist */,
 				A10000000000000000000231 /* Assets.xcassets */,
 			);
@@ -277,7 +295,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 2660;
+				LastUpgradeCheck = 2710;
 				ORGANIZATIONNAME = "Teacher Workbench";
 				TargetAttributes = {
 					A10000000000000000000301 = {
@@ -304,7 +322,7 @@
 			);
 			mainGroup = A10000000000000000000010;
 			packageReferences = (
-				A10000000000000000000411 /* XCRemoteSwiftPackageReference "SQLCipher.swift" */,
+				A10000000000000000000413 /* XCLocalSwiftPackageReference "SQLCipher" */,
 				A10000000000000000000412 /* XCRemoteSwiftPackageReference "ZIPFoundation" */,
 			);
 			productRefGroup = A10000000000000000000015 /* Products */;
@@ -360,6 +378,10 @@
 				A10000000000000000000110 /* Import/ImportModels.swift in Sources */,
 				A10000000000000000000111 /* Import/ImportService.swift in Sources */,
 				A10000000000000000000112 /* Import/XLSXParser.swift in Sources */,
+				A10000000000000000000136 /* Import/GradeImportService.swift in Sources */,
+				A10000000000000000000138 /* Import/GradePipelineModels.swift in Sources */,
+				A10000000000000000000139 /* Import/RawWorkbookDecoder.swift in Sources */,
+				A10000000000000000000140 /* Import/GradeImportPipeline.swift in Sources */,
 				A10000000000000000000113 /* Security/DatabaseKeyStore.swift in Sources */,
 				A10000000000000000000114 /* Services/AuthenticationService.swift in Sources */,
 				A10000000000000000000115 /* Services/PhoneCallService.swift in Sources */,
@@ -374,6 +396,8 @@
 				A10000000000000000000133 /* Data/PortabilityModels.swift in Sources */,
 				A10000000000000000000134 /* Data/DataPortabilityService.swift in Sources */,
 				A10000000000000000000135 /* UI/DataPrivacyView.swift in Sources */,
+				A10000000000000000000137 /* UI/GradesView.swift in Sources */,
+				A10000000000000000000141 /* UI/GradeImportWizardView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -702,28 +726,27 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-		A10000000000000000000411 /* XCRemoteSwiftPackageReference "SQLCipher.swift" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/sqlcipher/SQLCipher.swift.git";
-			requirement = {
-				kind = exactVersion;
-				version = 4.18.0;
-			};
-		};
 		A10000000000000000000412 /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/weichsel/ZIPFoundation.git";
 			requirement = {
-				kind = exactVersion;
-				version = 0.9.20;
+				kind = revision;
+				revision = 676ffa3df2c4dca955c0a464a443139fe6e45a1d;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
 
+	/* Begin XCLocalSwiftPackageReference section */
+		A10000000000000000000413 /* XCLocalSwiftPackageReference "SQLCipher" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/SQLCipher;
+		};
+	/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		A10000000000000000000401 /* SQLCipher */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000411 /* XCRemoteSwiftPackageReference "SQLCipher.swift" */;
+			package = A10000000000000000000413 /* XCLocalSwiftPackageReference "SQLCipher" */;
 			productName = SQLCipher;
 		};
 		A10000000000000000000402 /* ZIPFoundation */ = {

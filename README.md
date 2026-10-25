@@ -17,8 +17,8 @@ The project uses:
 
 - Swift 6 language mode
 - SwiftUI
-- the official `SQLCipher.swift` Swift Package, pinned to version 4.18.0
-- ZIPFoundation 0.9.20 for in-memory XLSX archive reading
+- SQLCipher 4.18.0 binary artifact through the local Swift package wrapper in `Packages/SQLCipher`
+- ZIPFoundation pinned to the resolved upstream revision for in-memory XLSX archive reading
 - CryptoKit for password-derived recovery-backup keys and domain export JSON
 - Keychain Services and LocalAuthentication
 
@@ -59,6 +59,12 @@ The database uses the schema from the task specification:
 - `parent_contact`
 - `import_batch`
 - `change_event`
+- `school_class`
+- `student_class_membership`
+- `assessment`
+- `student_score` (one row per student per assessment)
+- `exam` (optional class-owned group of related assessments)
+- `import_batch_assessment` (one batch may populate several assessments)
 
 The database file and its directory use complete iOS file protection. No plaintext database backup is created by the app. The SQLCipher database is only opened and accessed by `EncryptedDatabaseService`; views and the repository never execute SQL directly.
 
@@ -94,6 +100,24 @@ Blank values and placeholders such as `-`, `无`, and `未填写` become databas
 
 Imports match by student number first, then imported opaque student ID, then unambiguous name plus current/primary-school class. Matching updates preserve blank-sensitive manual contact data. A later file cannot delete records merely by omitting them; explicit contact archiving is a separate action.
 
+## Gradebook workflow
+
+Grade imports use a staged model: workbook bytes become coordinate-addressed worksheets; table candidates carry scores and reasons; an editable `GradeImportMappingPlan` maps stable worksheet/column identities to student fields and any number of score definitions; normalized records are long-form; student resolution produces explicit outcomes; and confirmation freezes one immutable transaction plan. The roster import continues to use its existing adapter and behavior.
+
+Table detection is deterministic and bounded: it examines the first 20 nonempty rows, header spans of one to three rows, up to 80 columns and up to 20 following data rows. It scores known identity and score labels, numeric/status consistency and text identity evidence. Merged labels propagate only through recorded merge ranges. Footer/summary exclusions are proposals that appear in the preview and remain editable. A file is still available for manual worksheet and range selection when detection finds no candidate.
+
+Each source column is identified by worksheet ID and original column position, so repeated or blank labels stay separate. The grade row contains a student name, score, subject, class rank and school rank. Admission-ticket numbers and other unmapped columns are ignored. The importer suggests column mappings from each workbook; the exam name is entered by the user, while a title detected above the table is shown only as a suggestion. Tables with one subject column are split into one subject assessment per distinct subject value; wide tables can continue to use a separate score column per subject.
+
+Student matching uses active students in the confirmed class. Exact, normalized names may be matched automatically when the user enables name matching; duplicate or unmatched names can be assigned manually from the target class. Names are NFC-normalized, trimmed, internal whitespace is collapsed and text is lowercased; punctuation is retained and no fuzzy matching is used. Grade import never creates or changes roster profiles.
+
+Scores and ranks are stored on the student result for an assessment; the assessment supplies the subject and the related exam supplies the user-entered exam name. Class and school ranks each record whether they apply to the overall exam or to that subject. Long tables with a subject column infer subject rank scope; headers such as **数学班名次** can identify a rank for a particular subject. Blank scores do not overwrite existing scores, but mapped rank values can still be saved on a row without a score. Ranks must be positive integers. Legacy absent/exempt score values remain readable.
+
+Partial validation is explicit: an identity or student-resolution problem excludes the full source row; a score-cell error excludes only that student/definition record; an identical duplicate after resolution is deduplicated with a warning; conflicting duplicates exclude every record in that duplicate group. Other valid records remain previewable. Confirmation shows accepted writes and exclusions. Commit rechecks class membership and explicit update targets, then writes the exam, assessments, scores, batch links and change events in one transaction. A stale plan or SQL failure rolls everything back. Blank operations never replace existing scores.
+
+Schema v3 adds class-owned exams and links assessments and import batches to them. Schema v4 adds class and school rank columns to student scores and supports rank-only results; v5 adds reversible score deletion; v6 adds independent rank-scope fields. Earlier databases migrate sequentially, and older ranks default to overall ranking. Recovery backups retain their versioned encrypted database-snapshot format and run schema migrations on restore. Grade JSON exports are version 3; CSV/XLSX exports include 考试名称,姓名,成绩,学科,班名次,班名次范围,校名次,校名次范围.
+
+Absent and exempt legacy values export as `缺考` and `免考`.
+
 The source URL is not copied into the app sandbox. Its bytes are read only while preparing the preview, and the in-memory parsed representation is released after the preview is dismissed or committed.
 
 ## Contact and call behavior
@@ -118,9 +142,9 @@ Use synthetic data until the full import, edit, re-import, lock, and call flow p
 
 ## Known implementation boundaries
 
-- XLSX parsing does not evaluate formulas, interpret merged cells, or join data across multiple worksheets. It selects the first recognizable student worksheet, or the best non-empty worksheet when no sheet matches the student-header heuristic.
+- XLSX parsing uses stored cell values; it does not evaluate formulas. Grade import reads all sheets and merge ranges but does not join multiple sheets into one table. Roster import keeps its older first-recognizable-sheet adapter.
 - The project requires Xcode to resolve the SQLCipher binary package and build for Apple platforms.
 - The database key is device-bound. Deleting the app or losing the Keychain item makes the encrypted database unrecoverable by design.
 - Recovery backups use independent passwords and are not tied to the original device Keychain key. Losing a recovery-backup password makes that backup unrecoverable by design.
-- Backup format version 1 currently packages the core database and contact/student modules. Attachment metadata and future module-provider boundaries are defined, but binary attachments and grades are not yet implemented.
-- The default import mode permits name-plus-class matching when student number is absent. Enable `Strict student-number matching` in the preview when every row must contain a student number.
+- Backup format version 1 currently packages the core database and contact/student/grade modules. Attachment metadata and future module-provider boundaries are defined, but binary attachments are not yet implemented.
+- Roster import retains its existing configurable match behavior. Grade import uses exact-name matching within the confirmed class or manual row assignment.
