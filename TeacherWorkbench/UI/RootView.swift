@@ -128,6 +128,7 @@ struct LockView: View {
                 .padding(.vertical, 44)
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lock-screen")
     }
 }

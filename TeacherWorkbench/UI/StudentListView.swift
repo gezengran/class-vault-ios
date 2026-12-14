@@ -29,6 +29,10 @@ struct StudentListView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
+                        if !viewModel.classNames.isEmpty {
+                            classChips
+                        }
+
                         listHeader
 
                         if viewModel.isLoading && viewModel.students.isEmpty {
@@ -50,9 +54,6 @@ struct StudentListView: View {
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $viewModel.searchText, prompt: "搜索姓名或学号")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    classFilter
-                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         isShowingStudentEditor = true
@@ -290,36 +291,41 @@ struct StudentListView: View {
         }
     }
 
-    private var classFilter: some View {
-        Menu {
-            Button {
-                viewModel.selectedClass = ""
-            } label: {
-                HStack {
-                    Text("全部当前班级")
-                    if viewModel.selectedClass.isEmpty {
-                        Image(systemName: "checkmark")
-                    }
+    private var classChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                classChip(title: "全部", className: "")
+                ForEach(viewModel.classNames, id: \.self) { className in
+                    classChip(title: className, className: className)
                 }
             }
-            ForEach(viewModel.classNames, id: \.self) { className in
-                Button {
-                    viewModel.selectedClass = className
-                } label: {
-                    HStack {
-                        Text(className)
-                        if viewModel.selectedClass == className {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "line.3.horizontal.decrease.circle")
+            .padding(.vertical, 2)
         }
-        .accessibilityLabel(viewModel.selectedClass.isEmpty ? "当前班级筛选" : "当前班级：\(viewModel.selectedClass)")
-        .disabled(viewModel.classNames.count < 2)
-        .accessibilityIdentifier("class-filter")
+    }
+
+    private func classChip(title: String, className: String) -> some View {
+        let isSelected = viewModel.selectedClass == className
+        return Button {
+            viewModel.selectedClass = className
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                if let count = viewModel.classCounts[className] {
+                    Text("\(count)")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                }
+            }
+            .foregroundStyle(isSelected ? Color.white : AppTheme.accent)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(isSelected ? AppTheme.accent : AppTheme.accent.opacity(0.10), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityLabel("\(title)，\(viewModel.classCounts[className].map { "\($0) 人" } ?? "人数未知")")
+        .accessibilityIdentifier("class-chip-\(className.isEmpty ? "all" : className)")
     }
 
     private var supportedImportTypes: [UTType] {
@@ -358,9 +364,11 @@ struct StudentListView: View {
 private struct StudentCardView: View {
     let student: StudentSummary
 
-    var body: some View {
-        let appearance = StudentGenderAppearance(gender: student.gender)
+    private var appearance: StudentGenderAppearance {
+        StudentGenderAppearance(gender: student.gender)
+    }
 
+    var body: some View {
         HStack(spacing: 14) {
             InitialBadge(text: student.name, size: 52, color: appearance.accent)
 
@@ -399,18 +407,11 @@ private struct StudentCardView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
-        .overlay(alignment: .leading) {
-            Capsule()
-                .fill(appearance.accent)
-                .frame(width: 5)
-                .padding(.vertical, 14)
-        }
+        .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous)
-                .stroke(appearance.accent.opacity(0.18), lineWidth: 1)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
         }
-        .shadow(color: appearance.accent.opacity(0.08), radius: 10, y: 4)
         .contentShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
     }
 }

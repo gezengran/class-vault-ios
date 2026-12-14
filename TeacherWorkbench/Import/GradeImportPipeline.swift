@@ -14,9 +14,14 @@ public struct GradeImportPipeline: Sendable {
             let lastRow = rowBounds.upperBound
             let lastColumn = min(columnBounds.upperBound, columnBounds.lowerBound + 79)
             for headerStart in nonemptyRows {
+                // 标题行（整行同一个合并标题）永远不是表头；否则合并单元格会把
+                // 标题复制进每一列，标题里的“学科”等字样还会污染列角色判断。
+                guard !isTitleRow(worksheet: worksheet, row: headerStart, columns: columnBounds.lowerBound...lastColumn) else { continue }
                 for spanLength in 1...3 {
                     let headerEnd = headerStart + spanLength - 1
                     guard headerEnd < lastRow else { continue }
+                    let headerRange = headerStart...headerEnd
+                    guard !headerRange.contains(where: { isTitleRow(worksheet: worksheet, row: $0, columns: columnBounds.lowerBound...lastColumn) }) else { continue }
                     let firstDataRow = headerEnd + 1
                     let sampleEnd = min(lastRow, firstDataRow + 19)
                     let provisional = TableSelection(
@@ -26,8 +31,32 @@ public struct GradeImportPipeline: Sendable {
                         inferredMetadata: inferredMetadata(workbook: workbook, worksheet: worksheet, beforeRow: headerStart)
                     )
                     let columns = sourceColumns(for: provisional, in: worksheet, columns: columnBounds.lowerBound...lastColumn)
-                    let evaluated = scoreHeader(columns: columns, worksheet: worksheet, firstDataRow: firstDataRow, sampleEnd: sampleEnd)
+                    var evaluated = scoreHeader(columns: columns, worksheet: worksheet, firstDataRow: firstDataRow, sampleEnd: sampleEnd)
                     guard evaluated.score >= 4 else { continue }
+                    if headerRange.contains(where: { headerRowLooksLikeData(worksheet: worksheet, row: $0, columns: columnBounds.lowerBound...lastColumn) }) {
+                        evaluated.score -= 6
+                        evaluated.reasons.append("表头范围内有疑似数据行")
+                    }
+                    if columns.contains(where: { column in
+                        guard let role = GradeImportAliasDictionary().identityRole(for: column.displayLabel) else { return false }
+                        return role == .name || role == .studentNumber || role == .studentID
+                    }) {
+                        let firstRowHasIdentity = columns.contains { column in
+                            guard let role = GradeImportAliasDictionary().identityRole(for: column.displayLabel),
+                                  role == .name || role == .studentNumber || role == .studentID else { return false }
+                            return ValueNormalizer.optionalText(worksheet.value(row: firstDataRow, column: column.column)) != nil
+                        }
+                        if firstRowHasIdentity {
+                            evaluated.score += 4
+                        } else {
+                            evaluated.score -= 4
+                            evaluated.reasons.append("首行数据缺少学生身份")
+                        }
+                    }
+                    if rowLooksLikeSubHeader(worksheet: worksheet, row: firstDataRow, columns: columnBounds.lowerBound...lastColumn) {
+                        evaluated.score -= 5
+                        evaluated.reasons.append("表头下方还有一行子表头")
+                    }
                     var selection = provisional
                     var reasons = evaluated.reasons
                     let footerRows = proposedSummaryRows(worksheet: worksheet, selection: selection, columns: columns)
@@ -54,24 +83,28 @@ public struct GradeImportPipeline: Sendable {
         let columns = columns(for: selection, in: workbook)
         var plan = GradeImportMappingPlan(selection: selection, metadata: metadata)
         let aliases = GradeImportAliasDictionary()
+        var confidence: [String: Double] = [:]
         for column in columns {
-            if let dataRole = dataRole(for: column) {
-                plan.columnRoles[column.id] = dataRole
+            if let evaluated = dataRole(for: column) {
+                plan.columnRoles[column.id] = evaluated.role
+                confidence[column.id] = evaluated.confidence
                 continue
             }
             if let identity = aliases.identityRole(for: column.displayLabel) {
-                plan.columnRoles[column.id] = identity == .name ? .identity(.name) : .ignored
+                plan.columnRoles[column.id] = .identity(identity)
+                confidence[column.id] = 1.0
                 continue
             }
             if associatedHeaderRole(for: column) != nil {
                 plan.columnRoles[column.id] = .ignored
+                confidence[column.id] = 1.0
                 continue
             }
             let normalized = ValueNormalizer.normalizedHeader(column.displayLabel)
             let normalizedParts = Set(column.headerComponents.map(ValueNormalizer.normalizedHeader) + [normalized])
-            if !normalizedParts.isDisjoint(with: Self.nonGradeAliases) { plan.columnRoles[column.id] = .ignored; continue }
-            if !normalizedParts.isDisjoint(with: Self.statusAliases) { plan.columnRoles[column.id] = .ignored; continue }
-            if !normalizedParts.isDisjoint(with: Self.commentAliases) { plan.columnRoles[column.id] = .ignored; continue }
+            if !normalizedParts.isDisjoint(with: Self.nonGradeAliases) { plan.columnRoles[column.id] = .ignored; confidence[column.id] = 1.0; continue }
+            if !normalizedParts.isDisjoint(with: Self.statusAliases) { plan.columnRoles[column.id] = .ignored; confidence[column.id] = 1.0; continue }
+            if !normalizedParts.isDisjoint(with: Self.commentAliases) { plan.columnRoles[column.id] = .ignored; confidence[column.id] = 1.0; continue }
             if let sheet = workbook.worksheets.first(where: { $0.id == selection.worksheetID }),
                looksLikeScoreColumn(column.column, selection: selection, worksheet: sheet) {
                 let label = proposedScoreLabel(for: column)
@@ -79,11 +112,84 @@ public struct GradeImportPipeline: Sendable {
                 let definition = ScoreDefinition(id: "score-\(column.worksheetID)-\(column.column)", label: label, kind: kind)
                 plan.scoreDefinitions.append(definition)
                 plan.columnRoles[column.id] = .score(scoreDefinitionID: definition.id)
+                // 表头写了“得分/成绩”的分数列把握高；纯靠数值猜出来的列留出确认余地。
+                confidence[column.id] = normalizedParts.isDisjoint(with: Self.scoreAliases) ? 0.8 : 0.95
             } else {
                 plan.columnRoles[column.id] = .ignored
+                confidence[column.id] = 1.0
             }
         }
+        attachAuxiliaryColumns(to: &plan, columns: columns, confidence: &confidence)
+        attachImplicitSubjectRanks(to: &plan, columns: columns, confidence: &confidence)
+        plan.columnConfidence = confidence
         return plan
+    }
+
+    /// 很多导出表把名次列直接排在科目后面（语文 | 校次 | 班次），表头不再写科目名。
+    /// 这类名次归属前一个成绩列；前一个是总分时保持总排名。
+    private func attachImplicitSubjectRanks(to plan: inout GradeImportMappingPlan, columns: [SourceColumn], confidence: inout [String: Double]) {
+        var lastScore: (label: String, kind: AssessmentKind)?
+        for column in columns {
+            guard let role = plan.columnRoles[column.id] else { continue }
+            switch role {
+            case .score(let id):
+                if let definition = plan.scoreDefinitions.first(where: { $0.id == id }) {
+                    lastScore = (definition.label, definition.kind)
+                }
+            case .schoolRank, .classRank:
+                guard let lastScore, lastScore.kind == .subjectScore, !lastScore.label.isEmpty else { continue }
+                plan.columnRoles[column.id] = role == .schoolRank
+                    ? .subjectSchoolRank(subject: lastScore.label)
+                    : .subjectClassRank(subject: lastScore.label)
+                confidence[column.id] = 0.8
+            default:
+                continue
+            }
+        }
+    }
+
+    /// Second pass: a 状态/备注 column belongs to the subject whose header group it
+    /// sits in ("数学 · 状态"), or to the only score column when the sheet has one.
+    /// Without this the column stays `ignored` and the plan can never commit.
+    private func attachAuxiliaryColumns(to plan: inout GradeImportMappingPlan, columns: [SourceColumn], confidence: inout [String: Double]) {
+        let definitions = plan.scoreDefinitions
+        guard !definitions.isEmpty else { return }
+        let definitionContexts = definitions.map { definition in
+            (definition, scoreDefinitionContext(definition, plan: plan, columns: columns))
+        }
+        for column in columns {
+            guard let existing = plan.columnRoles[column.id], case .ignored = existing else { continue }
+            guard let auxiliaryRole = associatedHeaderRole(for: column) else { continue }
+            let context = headerContext(for: column, role: auxiliaryRole)
+            let matches = definitionContexts.filter { headerContextsMatch(context, $0.1) }
+            let target: ScoreDefinition?
+            if matches.count == 1 {
+                target = matches[0].0
+            } else if definitions.count == 1, matches.isEmpty || context.isEmpty {
+                target = definitions[0]
+            } else {
+                target = nil
+            }
+            guard let target else { continue }
+            switch auxiliaryRole {
+            case .status:
+                plan.columnRoles[column.id] = .status(scoreDefinitionID: target.id)
+                confidence[column.id] = 0.9
+            case .comment:
+                plan.columnRoles[column.id] = .comment(scoreDefinitionID: target.id)
+                confidence[column.id] = 0.9
+            case .score:
+                continue
+            }
+        }
+    }
+
+    private func scoreDefinitionContext(_ definition: ScoreDefinition, plan: GradeImportMappingPlan, columns: [SourceColumn]) -> [String] {
+        guard let column = columns.first(where: { column in
+            if case .score(let id)? = plan.columnRoles[column.id] { return id == definition.id }
+            return false
+        }) else { return [] }
+        return headerContext(for: column, role: .score)
     }
 
     public func validateMapping(_ plan: GradeImportMappingPlan, columns: [SourceColumn]) -> [GradePipelineIssue] {
@@ -130,9 +236,13 @@ public struct GradeImportPipeline: Sendable {
             if case .ignored = role { continue }
             issues.append(GradePipelineIssue(code: "unknown_source_column", message: "映射引用了当前表格中不存在的列。"))
         }
-        let hasIdentity = activeMappings.contains { _, role in if case .identity(.name) = role { return true }; return false }
+        // 学号 / 学生 ID 也是合法身份列：resolve() 优先用它们匹配，姓名只作兜底。
+        let hasIdentity = activeMappings.contains { _, role in
+            if case .identity(let field) = role { return field == .name || field == .studentNumber || field == .studentID }
+            return false
+        }
         if !hasIdentity {
-            issues.append(GradePipelineIssue(code: "missing_identity_mapping", message: "没有识别到姓名列，无法自动匹配学生。请检查表头是否包含姓名。"))
+            issues.append(GradePipelineIssue(code: "missing_identity_mapping", message: "没有识别到学生身份列（姓名或学号），无法自动匹配学生。"))
         }
         if ValueNormalizer.optionalText(plan.metadata.confirmedClassID) == nil {
             issues.append(GradePipelineIssue(code: "missing_target_class", message: "请选择要导入成绩的班级。"))
@@ -155,6 +265,7 @@ public struct GradeImportPipeline: Sendable {
         } else {
             let genericScoreLabels = Self.scoreAliases.union(Self.totalAliases)
             let unidentified = plan.scoreDefinitions.filter {
+                guard $0.kind != .total else { return false }
                 let label = ValueNormalizer.normalizedHeader($0.label)
                 let generatedColumnLabel = label.hasPrefix("第") && label.hasSuffix("列")
                 return genericScoreLabels.contains(label) || generatedColumnLabel
@@ -291,7 +402,7 @@ public struct GradeImportPipeline: Sendable {
                     recordIssues.append(GradePipelineIssue(code: "contradictory_score_status", message: "成绩单元格和状态列表达了不同状态。", sourceLocations: [scoreLocation] + (statusLocation.map { [$0] } ?? []), recordID: "\(rowID):\(definitionID)", scoreDefinitionID: definitionID))
                 }
                 let status = scoreTokenStatus ?? explicitStatus
-                if numeric != nil && (status == .absent || status == .exempt) {
+                if numeric != nil && (status?.isExcludedFromStatistics ?? false) {
                     recordIssues.append(GradePipelineIssue(code: "contradictory_numeric_status", message: "数值成绩不能同时标记为缺考或免考。", sourceLocations: [scoreLocation] + (statusLocation.map { [$0] } ?? []), recordID: "\(rowID):\(definitionID)", scoreDefinitionID: definitionID))
                 }
                 if let numeric, numeric < 0 {
@@ -304,11 +415,15 @@ public struct GradeImportPipeline: Sendable {
                 guard recordIssues.isEmpty else { continue }
                 let operation: GradeRecordOperation
                 if let numeric { operation = .setScore(numeric) }
-                else if status == .absent || status == .exempt { operation = .setStatus(status!) }
+                else if let status, status.isExcludedFromStatistics { operation = .setStatus(status) }
                 else { operation = .noChange }
                 let subjectLocation = subjectColumn.map { [SourceLocation(worksheetID: sheet.id, row: row, column: $0.column)] } ?? []
                 let rankLocations = [classRankColumn, schoolRankColumn].compactMap { $0 }.map { SourceLocation(worksheetID: sheet.id, row: row, column: $0.0.column) }
-                let locations = identityLocations + [scoreLocation] + subjectLocation + rankLocations + (statusLocation.map { [$0] } ?? []) + (commentColumn.map { [SourceLocation(worksheetID: sheet.id, row: row, column: $0.column)] } ?? [])
+                var locations = identityLocations + [scoreLocation] + subjectLocation + rankLocations
+                if let statusLocation { locations.append(statusLocation) }
+                if let commentColumn {
+                    locations.append(SourceLocation(worksheetID: sheet.id, row: row, column: commentColumn.column))
+                }
                 records.append(NormalizedGradeRecord(id: "\(rowID):\(definitionID)", sourceRowID: rowID, identity: identity, scoreDefinitionID: definitionID, subject: subject ?? definition.label, operation: operation, classRank: classRank, schoolRank: schoolRank, classRankScope: classRankColumn?.3 ?? .overall, schoolRankScope: schoolRankColumn?.3 ?? .overall, comment: comment, sourceLocations: locations))
             }
         }
@@ -325,6 +440,9 @@ public struct GradeImportPipeline: Sendable {
             return (number, student)
         }, by: \.0)
         let byName = Dictionary(grouping: students, by: { normalizeName($0.name) })
+        // 名单里完全没有学号时，表格中的学号列只作展示用，匹配退回姓名，
+        // 否则整班都会因为「学号未命中」被判成身份冲突。
+        let rosterHasStudentNumbers = !byNumber.isEmpty
         var outcomes: [String: GradeStudentResolution] = [:]
         for record in records {
             let identity = record.identity
@@ -333,17 +451,35 @@ public struct GradeImportPipeline: Sendable {
                 continue
             }
             if let className = identity.className, let confirmedClassName = metadata.confirmedClassName,
-               normalizeName(className) != normalizeName(confirmedClassName) {
+               !classNamesMatch(className, confirmedClassName) {
                 outcomes[record.sourceRowID] = .conflictingIdentity
                 continue
             }
             var supplied: [GradeIdentityField: [GradeStudentCandidate]] = [:]
-            if let id = ValueNormalizer.optionalText(identity.studentID) { supplied[.studentID] = byID[id] ?? [] }
-            if let number = ValueNormalizer.normalizedMatchValue(identity.studentNumber) { supplied[.studentNumber] = byNumber[number, default: []].map(\.1) }
+            if let id = ValueNormalizer.optionalText(identity.studentID) {
+                // 内部 ID 只可能来自本应用的导出，命中必须是唯一的一条。
+                let hits = byID[id] ?? []
+                guard hits.count == 1 else { outcomes[record.sourceRowID] = .conflictingIdentity; continue }
+                supplied[.studentID] = hits
+            }
+            if rosterHasStudentNumbers, let number = ValueNormalizer.normalizedMatchValue(identity.studentNumber) {
+                let hits = byNumber[number, default: []].map(\.1)
+                // 学号未命中时按文档约定退回姓名匹配；命中多名才视为冲突。
+                if !hits.isEmpty {
+                    guard hits.count == 1 else { outcomes[record.sourceRowID] = .conflictingIdentity; continue }
+                    supplied[.studentNumber] = hits
+                }
+            }
             if !supplied.isEmpty {
-                guard supplied.values.allSatisfy({ $0.count == 1 }) else { outcomes[record.sourceRowID] = .conflictingIdentity; continue }
                 let candidates = supplied.values.compactMap(\.first)
                 guard Set(candidates.map(\.id)).count == 1, let winner = candidates.first else { outcomes[record.sourceRowID] = .conflictingIdentity; continue }
+                if let name = ValueNormalizer.optionalText(identity.name), metadata.nameMatchingEnabled {
+                    let nameHits = byName[normalizeName(name), default: []]
+                    if nameHits.count == 1, let nameHit = nameHits.first, nameHit.id != winner.id {
+                        outcomes[record.sourceRowID] = .conflictingIdentity
+                        continue
+                    }
+                }
                 let method = supplied[.studentID] != nil ? "studentID" : "studentNumber"
                 outcomes[record.sourceRowID] = .uniquelyResolved(studentID: winner.id, method: method)
             } else if let name = ValueNormalizer.optionalText(identity.name), metadata.nameMatchingEnabled {
@@ -371,6 +507,44 @@ public struct GradeImportPipeline: Sendable {
         let records = expanded.records.filter { !excludedRows.contains($0.sourceRowID) }
         let resolutions = resolve(records: records, students: students, metadata: mapping.metadata, manualSelections: manualSelections)
         var issues = normalized.issues
+        let lowConfidenceColumns = columns.filter { column in
+            guard let role = mapping.columnRoles[column.id] else { return false }
+            let confidence = mapping.columnConfidence?[column.id] ?? 1.0
+            guard confidence < 0.75 else { return false }
+            switch role {
+            case .score, .subject, .schoolRank, .classRank, .subjectSchoolRank, .subjectClassRank:
+                return true
+            default:
+                return false
+            }
+        }.map(\.displayLabel)
+        if !lowConfidenceColumns.isEmpty {
+            let names = lowConfidenceColumns.prefix(5).joined(separator: "、")
+            let suffix = lowConfidenceColumns.count > 5 ? " 等 \(lowConfidenceColumns.count) 列" : ""
+            issues.append(GradePipelineIssue(
+                severity: .warning,
+                code: "low_confidence_mapping",
+                message: "这些列是按位置/数据推断的，导入前请核对：\(names)\(suffix)。"
+            ))
+        }
+        let classMismatchRecords = records.filter { record in
+            guard let expected = mapping.metadata.confirmedClassName,
+                  let actual = ValueNormalizer.optionalText(record.identity.className) else { return false }
+            return !classNamesMatch(actual, expected)
+        }
+        if let firstMismatch = classMismatchRecords.first,
+           let expected = mapping.metadata.confirmedClassName,
+           let actual = ValueNormalizer.optionalText(firstMismatch.identity.className) {
+            // 整张表都不是所选班级才算阻断；混合班级的校表只提示跳过其他班。
+            let allMismatched = classMismatchRecords.count == records.count
+            issues.append(GradePipelineIssue(
+                severity: allMismatched ? .error : .warning,
+                code: "class_mismatch",
+                message: allMismatched
+                    ? "表格中的班级「\(actual)」与所选班级「\(expected)」不一致，全部记录已跳过。请重新选择班级，或核对名单与表格中的班级名称。"
+                    : "表格中有 \(classMismatchRecords.count) 条记录属于其他班级（如「\(actual)」），已跳过；只导入所选班级「\(expected)」的成绩。"
+            ))
+        }
         var resolved: [ResolvedGradeRecord] = []
         var excluded: [ExcludedGradeRecord] = rowIssues.compactMap { issue in
             guard let id = issue.recordID else { return nil }
@@ -393,7 +567,19 @@ public struct GradeImportPipeline: Sendable {
                 }
                 _ = candidates
             case .conflictingIdentity:
-                if reportedResolutionRows.insert(record.sourceRowID).inserted {
+                let rowClassName = ValueNormalizer.optionalText(record.identity.className)
+                let expectedClassName = mapping.metadata.confirmedClassName
+                if let rowClassName, let expectedClassName, !classNamesMatch(rowClassName, expectedClassName) {
+                    // 整班不一致已在上方合并成一条全局提示，逐行只记排除原因。
+                    if reportedResolutionRows.insert(record.sourceRowID).inserted {
+                        excluded.append(ExcludedGradeRecord(
+                            recordID: record.sourceRowID,
+                            reasonCode: "class_mismatch",
+                            reason: "表格中的班级「\(rowClassName)」与所选班级「\(expectedClassName)」不一致，此行已跳过。",
+                            sourceLocations: record.identity.sourceLocations
+                        ))
+                    }
+                } else if reportedResolutionRows.insert(record.sourceRowID).inserted {
                     let issue = GradePipelineIssue(code: "conflicting_identity", message: "此行的学生身份信息不一致，无法安全匹配，此行已跳过。", sourceLocations: record.identity.sourceLocations, recordID: record.sourceRowID, rowLevel: true)
                     issues.append(issue); excluded.append(ExcludedGradeRecord(recordID: record.sourceRowID, reasonCode: issue.code, reason: issue.message, sourceLocations: issue.sourceLocations))
                 }
@@ -496,6 +682,45 @@ public struct GradeImportPipeline: Sendable {
         }
     }
 
+    private func cellText(worksheet: RawWorksheet, row: Int, column: Int) -> String? {
+        if let direct = worksheet.value(row: row, column: column), !direct.isEmpty { return direct }
+        guard let merge = worksheet.mergedRanges.first(where: { $0.contains(row: row, column: column) }),
+              let value = worksheet.value(row: merge.firstRow, column: merge.firstColumn), !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// 一整行只有一个值（合并标题或导出软件把标题复制到每格）视为标题行。
+    /// CSV/TSV 没有合并信息，标题只落在 A1，用「工作表第一行」兜底。
+    private func isTitleRow(worksheet: RawWorksheet, row: Int, columns: ClosedRange<Int>) -> Bool {
+        let values = columns.compactMap { ValueNormalizer.optionalText(cellText(worksheet: worksheet, row: row, column: $0)) }
+        guard !values.isEmpty else { return false }
+        if values.count == 1 && worksheet.rowBounds?.lowerBound == row { return true }
+        return Set(values).count == 1 && values.count >= max(3, Int(Double(columns.count) * 0.6))
+    }
+
+    /// 表头行里出现一多半数字，说明这其实是数据行被算进了表头。
+    private func headerRowLooksLikeData(worksheet: RawWorksheet, row: Int, columns: ClosedRange<Int>) -> Bool {
+        var filled = 0
+        var numeric = 0
+        for column in columns {
+            guard let value = ValueNormalizer.optionalText(cellText(worksheet: worksheet, row: row, column: column)) else { continue }
+            filled += 1
+            if parseNumber(value) != nil { numeric += 1 }
+        }
+        return filled >= 3 && numeric >= max(3, filled / 2)
+    }
+
+    /// 常见两级表头的第二行：得分 / 校次 / 班次 / 名次 / 备注……
+    private func rowLooksLikeSubHeader(worksheet: RawWorksheet, row: Int, columns: ClosedRange<Int>) -> Bool {
+        let tokens: Set<String> = ["得分", "成绩", "分数", "校次", "班次", "名次", "排名", "等级", "满分", "状态", "备注", "评语", "得分率"]
+        var hits = 0
+        for column in columns {
+            guard let value = ValueNormalizer.optionalText(worksheet.value(row: row, column: column)) else { continue }
+            if tokens.contains(ValueNormalizer.normalizedHeader(value)) { hits += 1 }
+        }
+        return hits >= 2
+    }
+
     private func activeMappings(for plan: GradeImportMappingPlan, columns: [SourceColumn]) -> [(SourceColumn, GradeColumnRole)] {
         columns.compactMap { column in
             guard !plan.selection.excludedColumns.contains(column.column), let role = plan.columnRoles[column.id] else { return nil }
@@ -504,35 +729,48 @@ public struct GradeImportPipeline: Sendable {
         }
     }
 
-    private func dataRole(for column: SourceColumn) -> GradeColumnRole? {
+    private func dataRole(for column: SourceColumn) -> (role: GradeColumnRole, confidence: Double)? {
         let components = column.headerComponents.map(ValueNormalizer.normalizedHeader)
         let values = components + [ValueNormalizer.normalizedHeader(column.displayLabel)]
-        let classAliases: Set<String> = ["班名次", "班级名次", "班内名次", "全班名次", "本班名次", "班排名", "班级排名", "班内排名", "本班排名", "classrank", "classranking"]
-        let schoolAliases: Set<String> = ["校名次", "学校名次", "校内名次", "全校名次", "校排名", "学校排名", "校内排名", "学校内排名", "schoolrank", "schoolranking"]
+        // 变化量列（校次进退步/班次进退步）不是名次，也不是成绩。
+        if values.contains(where: { value in GradeHeaderLexicon.changeMarkers.contains { value.contains($0) } }) {
+            return (.ignored, 1.0)
+        }
+        let classAliases = GradeHeaderLexicon.classRank
+        let schoolAliases = GradeHeaderLexicon.schoolRank
         let hasRankKeyword = values.contains { $0.contains("名次") || $0.contains("排名") || $0.contains("rank") || $0.contains("ranking") }
         let hasClassKeyword = values.contains { $0.contains("班") || $0.contains("class") }
         let hasSchoolKeyword = values.contains { $0.contains("校") || $0.contains("学校") || $0.contains("school") }
         if values.contains(where: { value in classAliases.contains(where: { value == $0 || value.hasSuffix($0) }) }) || (hasRankKeyword && hasClassKeyword) {
             let hint = subjectRankHint(components: components)
-            if hasSubjectRankKeyword(values) || hint != nil {
-                return .subjectClassRank(subject: hint)
+            let subjectHint = hint.flatMap { subjectHintValue($0) }
+            let exactAlias = values.contains { value in classAliases.contains(value) }
+            if subjectHint != nil || (hasSubjectRankKeyword(values) && hint == nil) {
+                return (.subjectClassRank(subject: subjectHint), exactAlias ? 0.9 : 0.85)
             }
-            return .classRank
+            return (.classRank, exactAlias ? 0.95 : 0.7)
         }
         if values.contains(where: { value in schoolAliases.contains(where: { value == $0 || value.hasSuffix($0) }) }) || (hasRankKeyword && hasSchoolKeyword) {
             let hint = subjectRankHint(components: components)
-            if hasSubjectRankKeyword(values) || hint != nil {
-                return .subjectSchoolRank(subject: hint)
+            let subjectHint = hint.flatMap { subjectHintValue($0) }
+            let exactAlias = values.contains { value in schoolAliases.contains(value) }
+            if subjectHint != nil || (hasSubjectRankKeyword(values) && hint == nil) {
+                return (.subjectSchoolRank(subject: subjectHint), exactAlias ? 0.9 : 0.85)
             }
-            return .schoolRank
+            return (.schoolRank, exactAlias ? 0.95 : 0.7)
         }
-        if values.contains(where: { value in
-            ["学科", "学科名称", "考试学科", "科目", "科目名称", "考试科目", "考试科目名称", "课程", "课程名称", "subject", "course"].contains(value)
-                || value.contains("subject") || value.contains("科目") || value.contains("学科") || value.contains("课程")
-        }) {
-            return .subject
+        if values.contains(where: { value in Self.subjectAliases.contains(value) }) {
+            return (.subject, 1.0)
+        }
+        if values.contains(where: { value in value.count <= 6 && (value.contains("学科") || value.contains("科目") || value.contains("课程")) }) {
+            return (.subject, 0.65)
         }
         return nil
+    }
+
+    /// 「总分」组的校次/班次是总排名，不是学科排名。
+    private func subjectHintValue(_ hint: String) -> String? {
+        Self.totalAliases.contains(ValueNormalizer.normalizedHeader(hint)) ? nil : hint
     }
 
     private func preferredRankColumn(from columns: [(SourceColumn, Bool, String?, GradeRankScope)]) -> (SourceColumn, Bool, String?, GradeRankScope)? {
@@ -562,6 +800,8 @@ public struct GradeImportPipeline: Sendable {
                 }
                 remainder = remainder.replacingOccurrences(of: "（", with: "").replacingOccurrences(of: "）", with: "").replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "")
                 if let subject = ValueNormalizer.optionalText(remainder),
+                   subject.count >= 2,
+                   !["本", "全", "内", "班级", "学校", "年级"].contains(subject),
                    !subject.contains("年级"),
                    !["高一", "高二", "高三", "初一", "初二", "初三", "一年级", "二年级", "三年级", "四年级", "五年级", "六年级"].contains(subject) {
                     return subject
@@ -679,11 +919,14 @@ public struct GradeImportPipeline: Sendable {
             }
             return label
         }
+        if let total = column.headerComponents.last(where: { Self.totalAliases.contains(ValueNormalizer.normalizedHeader($0)) }) {
+            return total
+        }
         return column.displayLabel.isEmpty ? "第\(column.column)列" : column.displayLabel
     }
 
     private func proposedSummaryRows(worksheet: RawWorksheet, selection: TableSelection, columns: [SourceColumn]) -> Set<Int> {
-        let markers = ["合计", "总计", "平均分", "平均", "最高分", "最低分", "人数", "统计", "说明", "备注"]
+        let markers = ["合计", "总计", "平均分", "平均", "最高分", "最低分", "人数", "统计", "说明", "备注", "注：", "注:"]
         let identityColumns = columns.filter { column in
             guard let role = GradeImportAliasDictionary().identityRole(for: column.displayLabel) else { return false }
             return role == .studentID || role == .studentNumber || role == .name
@@ -691,7 +934,10 @@ public struct GradeImportPipeline: Sendable {
         var rows = Set<Int>()
         let boundedEnd = min(selection.dataRows.upperBound, selection.dataRows.lowerBound + 499)
         guard selection.dataRows.lowerBound <= boundedEnd else { return rows }
-        for row in selection.dataRows.lowerBound...boundedEnd {
+        // 大表（500+ 行）的说明/合计往往在最末尾，前面只抽样 500 行会漏掉。
+        let tailStart = max(selection.dataRows.lowerBound, selection.dataRows.upperBound - 19)
+        let scannedRows = Set(Array(selection.dataRows.lowerBound...boundedEnd) + Array(tailStart...selection.dataRows.upperBound))
+        for row in scannedRows.sorted() {
             let values = columns.compactMap { ValueNormalizer.optionalText(worksheet.value(row: row, column: $0.column)) }
             if values.isEmpty { continue }
             let marker = values.contains { value in markers.contains(where: { value.contains($0) }) }
@@ -724,6 +970,9 @@ public struct GradeImportPipeline: Sendable {
 
     private func parseScoreStatus(_ value: String?) -> ScoreStatus? {
         guard let value = ValueNormalizer.optionalText(value)?.lowercased() else { return nil }
+        // 「5，剔除」这类写法带分值前缀，先判关键字再退回精确匹配。
+        if value.contains("剔除") || value.contains("excluded") { return .excluded }
+        if value.contains("未扫") || value.contains("未扫描") || value.contains("unscanned") { return .unscanned }
         return switch value {
         case "缺考", "缺席", "absent", "abs", "未参加": .absent
         case "免考", "免试", "exempt", "excused": .exempt
@@ -736,6 +985,36 @@ public struct GradeImportPipeline: Sendable {
         value.precomposedStringWithCanonicalMapping.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
     }
 
+    /// 班级名只用于确认「整班」是否一致，不该因为全角/半角括号或多余空格
+    /// 把一整份成绩表判成身份冲突。归一化后比较：宽度、空格、括号、年级写法。
+    private func classNamesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        normalizedClassKey(lhs) == normalizedClassKey(rhs)
+    }
+
+    private func normalizedClassKey(_ value: String) -> String {
+        let folded = value.folding(options: [.widthInsensitive, .caseInsensitive], locale: nil)
+        var text = folded
+        // 七年级/七1班 与 初一（1）班 是同一个班，两种写法都要能对上。
+        text = text.replacingOccurrences(of: "七年级", with: "初一")
+            .replacingOccurrences(of: "八年级", with: "初二")
+            .replacingOccurrences(of: "九年级", with: "初三")
+        if let first = text.first, ["七", "八", "九"].contains(first) {
+            let rest = text.dropFirst()
+            if let next = rest.first, next.isNumber || "一二三四五六七八九十（(".contains(next) {
+                let mapped = ["七": "初一", "八": "初二", "九": "初三"][String(first)] ?? String(first)
+                text = mapped + rest
+            }
+        }
+        let stripped = text
+            .replacingOccurrences(of: "年级", with: "")
+            .replacingOccurrences(of: "级", with: "")
+        let ignored = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()（）[]【】-—_"))
+        let compact = String(String.UnicodeScalarView(stripped.unicodeScalars.filter { !ignored.contains($0) }))
+        // 「初一八班」与「初一（8）班」指同一班；两侧对称转换，不会误并不同班级。
+        let numerals: [Character: String] = ["一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10"]
+        return String(compact.map { numerals[$0] ?? String($0) }.joined())
+    }
+
     private func operationSignature(_ operation: GradeRecordOperation, comment: String?, classRank: Int?, schoolRank: Int?, classRankScope: GradeRankScope, schoolRankScope: GradeRankScope) -> String {
         let action: String
         switch operation { case .setScore(let score): action = "score:\(score)"; case .setStatus(let status): action = "status:\(status.rawValue)"; case .noChange: action = "noChange" }
@@ -746,9 +1025,10 @@ public struct GradeImportPipeline: Sendable {
         switch field { case .studentID: "学生内部 ID"; case .studentNumber: "学号"; case .name: "姓名"; case .className: "班级" }
     }
 
-    private static let scoreAliases: Set<String> = ["成绩", "分数", "得分", "总分", "score", "scorevalue"]
-    private static let totalAliases: Set<String> = ["总分", "总成绩", "total", "totalscore"]
-    private static let statusAliases: Set<String> = ["状态", "成绩状态", "考勤状态", "scorestatus"]
-    private static let commentAliases: Set<String> = ["备注", "评语", "说明", "comment"]
-    private static let nonGradeAliases: Set<String> = ["序号", "序", "排名", "名次", "排名号", "row", "rownum", "ordinal", "rank", "校名", "学校名", "学校名称", "school", "schoolname", "准考证号", "准考证号码", "考号", "准考证", "admissionticketnumber", "examticketnumber"]
+    private static let scoreAliases: Set<String> = GradeHeaderLexicon.score
+    private static let subjectAliases: Set<String> = GradeHeaderLexicon.subject
+    private static let totalAliases: Set<String> = GradeHeaderLexicon.total
+    private static let statusAliases: Set<String> = GradeHeaderLexicon.status
+    private static let commentAliases: Set<String> = GradeHeaderLexicon.comment
+    private static let nonGradeAliases: Set<String> = GradeHeaderLexicon.nonGrade
 }

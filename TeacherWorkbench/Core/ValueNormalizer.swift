@@ -42,4 +42,36 @@ public enum ValueNormalizer {
             return nil
         }
     }
+
+    /// 中文姓名的拼音排序键：Any-Latin 转写后去声调、转小写。
+    /// 非中文保持原样（转写后通常等于自身）。
+    public static func pinyinSortKey(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let latin = trimmed.applyingTransform(.toLatin, reverse: false) ?? trimmed
+        return latin.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "zh_CN"))
+    }
+
+    /// 姓名按拼音升序；拼音相同按学号、再按原姓名稳定排序。
+    public static func isOrderedBeforeByPinyin(
+        nameA: String,
+        numberA: String?,
+        nameB: String,
+        numberB: String?
+    ) -> Bool {
+        let keyA = pinyinSortKey(nameA)
+        let keyB = pinyinSortKey(nameB)
+        if keyA != keyB { return keyA < keyB }
+
+        switch (optionalText(numberA), optionalText(numberB)) {
+        case let (a?, b?) where a != b:
+            return a.localizedStandardCompare(b) == .orderedAscending
+        case (nil, .some):
+            return false
+        case (.some, nil):
+            return true
+        default:
+            return nameA < nameB
+        }
+    }
 }

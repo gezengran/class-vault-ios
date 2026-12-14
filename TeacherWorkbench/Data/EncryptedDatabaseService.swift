@@ -256,7 +256,7 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
             }
             sql += " ORDER BY name COLLATE NOCASE, student_number COLLATE NOCASE"
 
-            return try queryLocked(sql: sql, arguments: arguments).compactMap { row in
+            let students: [StudentSummary] = try queryLocked(sql: sql, arguments: arguments).compactMap { row in
                 guard let id = text(row, "student_id"), let name = text(row, "name") else { return nil }
                 return StudentSummary(
                     id: id,
@@ -264,6 +264,12 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                     className: text(row, "display_class"),
                     studentNumber: text(row, "student_number"),
                     gender: text(row, "gender")
+                )
+            }
+            return students.sorted {
+                ValueNormalizer.isOrderedBeforeByPinyin(
+                    nameA: $0.name, numberA: $0.studentNumber,
+                    nameB: $1.name, numberB: $1.studentNumber
                 )
             }
         }
@@ -368,7 +374,7 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                     guard let value = edit.scoreValue, value.isFinite, value >= 0 else {
                         throw DatabaseError.invalidGradeEdit
                     }
-                case .absent, .exempt, .unscored:
+                case .absent, .exempt, .unscanned, .excluded, .unscored:
                     guard edit.scoreValue == nil else { throw DatabaseError.invalidGradeEdit }
                 }
 
@@ -390,9 +396,17 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                     return
                 }
 
+                let resolvedComment: String?
+                if let raw = edit.comment {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    resolvedComment = trimmed.isEmpty ? nil : trimmed
+                } else {
+                    resolvedComment = stored?.comment
+                }
+
                 let updated = StoredScoreRecord(
                     id: stored?.id ?? Self.opaqueIdentifier(prefix: "scr_"), assessmentID: edit.assessmentID, studentID: edit.studentID,
-                    scoreValue: edit.scoreValue, scoreStatus: edit.scoreStatus.rawValue, comment: stored?.comment,
+                    scoreValue: edit.scoreValue, scoreStatus: edit.scoreStatus.rawValue, comment: resolvedComment,
                     sourceRowNumber: stored?.sourceRowNumber, createdAt: stored?.createdAt ?? now, updatedAt: now,
                     sourceLocations: stored?.sourceLocations ?? [], classRank: edit.classRank, schoolRank: edit.schoolRank,
                     classRankScope: edit.classRankScope, schoolRankScope: edit.schoolRankScope
@@ -500,6 +514,36 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
         }
     }
 
+    /// Deletes an active exam only when it has no assessment rows. Orphan exams
+    /// left behind by older imports are otherwise invisible to cleanup because
+    /// `listExams` still shows them. History tables (import_batch, change_event)
+    /// are intentionally left untouched.
+    public func deleteExamIfEmpty(examID: String) throws {
+        try synchronized {
+            try transactionLocked {
+                guard try scalarTextLocked(
+                    sql: "SELECT status FROM exam WHERE exam_id = ?",
+                    arguments: [.text(examID)]
+                ) == "active" else {
+                    throw DatabaseError.recordNotFound
+                }
+                let assessmentCount = try scalarIntegerLocked(
+                    sql: "SELECT COUNT(*) FROM assessment WHERE exam_id = ?",
+                    arguments: [.text(examID)]
+                ) ?? 0
+                guard assessmentCount == 0 else { throw DatabaseError.invalidGradeEdit }
+                try executeLocked(
+                    sql: "DELETE FROM exam_participation WHERE exam_id = ?",
+                    arguments: [.text(examID)]
+                )
+                try executeLocked(
+                    sql: "DELETE FROM exam WHERE exam_id = ?",
+                    arguments: [.text(examID)]
+                )
+            }
+        }
+    }
+
     public func gradeResolutionStudents(classID: String) throws -> [GradeStudentCandidate] {
         try synchronized { try gradeResolutionStudentsLocked(classID: classID) }
     }
@@ -514,7 +558,7 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                 throw DatabaseError.recordNotFound
             }
             let assessments = try fetchAssessmentRecordsLocked(classID: classID, includeArchived: false)
-            let students = try queryLocked(
+            let students: [ClassGradebookStudent] = try queryLocked(
                 sql: """
                     SELECT s.student_id, s.name, COALESCE(NULLIF(sc.name, ''), NULLIF(s.class_name, '')) AS display_class,
                            s.student_number, s.gender
@@ -531,10 +575,16 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                 let scores = try? fetchGradebookCellsLocked(studentID: id, assessments: assessments)
                 return ClassGradebookStudent(student: student, scores: scores ?? [])
             }
+            let sortedStudents = students.sorted {
+                ValueNormalizer.isOrderedBeforeByPinyin(
+                    nameA: $0.student.name, numberA: $0.student.studentNumber,
+                    nameB: $1.student.name, numberB: $1.student.studentNumber
+                )
+            }
             return ClassGradebook(
                 schoolClass: toPublicClass(classRecord),
                 assessments: assessments.map(toPublicAssessment),
-                students: students
+                students: sortedStudents
             )
         }
     }
@@ -754,7 +804,7 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                     case .setScore(let value):
                         guard value.isFinite, value >= 0 else { throw DatabaseError.staleGradeImport }
                     case .setStatus(let value):
-                        guard value == .absent || value == .exempt else { throw DatabaseError.staleGradeImport }
+                        guard value.isExcludedFromStatistics, value != .unscored else { throw DatabaseError.staleGradeImport }
                     case .noChange: break
                     }
                     guard operation.classRank.map({ $0 > 0 }) ?? true,
@@ -840,7 +890,7 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                         guard value.isFinite, value >= 0 else { throw DatabaseError.staleGradeImport }
                         scoreValue = value; status = .scored
                     case .setStatus(let value):
-                        guard value == .absent || value == .exempt else { throw DatabaseError.staleGradeImport }
+                        guard value.isExcludedFromStatistics, value != .unscored else { throw DatabaseError.staleGradeImport }
                         scoreValue = nil; status = value
                     case .noChange:
                         guard operation.classRank != nil || operation.schoolRank != nil else {
@@ -869,6 +919,29 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
                 for operation in plan.assessments {
                     guard let assessmentID = assessmentIDsByDefinition[operation.scoreDefinitionID] else { throw DatabaseError.staleGradeImport }
                     try insertImportBatchAssessmentLocked(importID: importID, assessmentID: assessmentID, scoreDefinitionID: operation.scoreDefinitionID)
+                }
+                // v8 keeps the review queue in the database, not just in the
+                // preview: rejected rows and pipeline warnings must survive the
+                // import so a teacher can audit them later.
+                for record in plan.rejectedRecords {
+                    try insertImportIssueLocked(
+                        importID: importID,
+                        severity: "error",
+                        code: record.reasonCode,
+                        message: record.reason,
+                        rowNumber: record.sourceLocations.first?.row,
+                        entityID: record.recordID
+                    )
+                }
+                for issue in plan.issues {
+                    try insertImportIssueLocked(
+                        importID: importID,
+                        severity: issue.severity == .error ? "error" : "warning",
+                        code: issue.code,
+                        message: issue.message,
+                        rowNumber: issue.sourceLocations.first?.row,
+                        entityID: issue.recordID
+                    )
                 }
                 let reviewedRows = Set(plan.rejectedRecords.flatMap { $0.sourceLocations.map(\.row) }).sorted()
                 logger.record(operation: "grade_import_commit", rowCount: plan.acceptedRecords.count, insertedCount: insertedCount, updatedCount: updatedCount, rejectedCount: rejectedCount, importID: importID, sourceHash: plan.sourceHash)
@@ -1201,7 +1274,34 @@ public final class EncryptedDatabaseService: @unchecked Sendable {
     /// Allows invariant tests to install a SQLite trigger that forces a write
     /// failure after the import transaction has begun.
     func executeSQLForTesting(_ sql: String) throws {
-        try synchronized { try executeLocked(sql: sql) }
+        try synchronized {
+            var errorMessage: UnsafeMutablePointer<CChar>?
+            let code = sqlite3_exec(database, sql, nil, nil, &errorMessage)
+            if let errorMessage {
+                let message = String(cString: errorMessage)
+                sqlite3_free(errorMessage)
+                throw DatabaseError.databaseFailure(operation: "execute script: \(message)", code: code)
+            }
+            guard code == SQLITE_OK else {
+                throw DatabaseError.databaseFailure(operation: "execute script", code: code)
+            }
+        }
+    }
+
+    /// Migration DDL is fileprivate by design; tests that rebuild a legacy
+    /// schema need it verbatim rather than a hand-copied duplicate.
+    func migrationStatementsForTesting(upTo version: Int) -> [String] {
+        let all = [SQL.migrationOne, SQL.migrationTwo, SQL.migrationThree, SQL.migrationFour, SQL.migrationFive, SQL.migrationSix, SQL.migrationSeven]
+        return all.prefix(version).flatMap { $0 }
+    }
+
+    /// v8 invariants are about row shape, so tests need a narrow read hook.
+    func rowCountForTesting(_ sql: String, arguments: [String] = []) throws -> Int {
+        try synchronized { Int(try scalarIntegerLocked(sql: sql, arguments: arguments.map { .text($0) }) ?? 0) }
+    }
+
+    func scalarTextForTesting(_ sql: String, arguments: [String] = []) throws -> String? {
+        try synchronized { try scalarTextLocked(sql: sql, arguments: arguments.map { .text($0) }) }
     }
 
     func migrateForTesting() throws {
@@ -1343,6 +1443,10 @@ private extension EncryptedDatabaseService {
         let id: String
         let assessmentID: String
         let studentID: String
+        /// v8: the participation row this score belongs to. Resolved from
+        /// (assessment.exam_id, student_id) on write; nil for assessments with
+        /// no exam and for legacy rows that predate migration 7's backfill.
+        let participationID: String?
         let scoreValue: Double?
         let scoreStatus: String
         let comment: String?
@@ -1355,10 +1459,13 @@ private extension EncryptedDatabaseService {
         let createdAt: String
         let updatedAt: String
         let deletedAt: String?
+        /// v8: where the stored rank came from — the imported file or a local
+        /// computation. Ranks live only here; RankSnapshot is gone.
+        let rankOrigin: String
 
-        init(id: String, assessmentID: String, studentID: String, scoreValue: Double?, scoreStatus: String, comment: String?, sourceRowNumber: Int?, createdAt: String, updatedAt: String, sourceLocations: [SourceLocation] = [], classRank: Int? = nil, schoolRank: Int? = nil, classRankScope: GradeRankScope = .overall, schoolRankScope: GradeRankScope = .overall, deletedAt: String? = nil) {
-            self.id = id; self.assessmentID = assessmentID; self.studentID = studentID; self.scoreValue = scoreValue; self.scoreStatus = scoreStatus
-            self.comment = comment; self.classRank = classRank; self.schoolRank = schoolRank; self.classRankScope = classRankScope; self.schoolRankScope = schoolRankScope; self.sourceRowNumber = sourceRowNumber; self.createdAt = createdAt; self.updatedAt = updatedAt; self.sourceLocations = sourceLocations; self.deletedAt = deletedAt
+        init(id: String, assessmentID: String, studentID: String, scoreValue: Double?, scoreStatus: String, comment: String?, sourceRowNumber: Int?, createdAt: String, updatedAt: String, sourceLocations: [SourceLocation] = [], classRank: Int? = nil, schoolRank: Int? = nil, classRankScope: GradeRankScope = .overall, schoolRankScope: GradeRankScope = .overall, deletedAt: String? = nil, participationID: String? = nil, rankOrigin: String = "imported") {
+            self.id = id; self.assessmentID = assessmentID; self.studentID = studentID; self.participationID = participationID; self.scoreValue = scoreValue; self.scoreStatus = scoreStatus
+            self.comment = comment; self.classRank = classRank; self.schoolRank = schoolRank; self.classRankScope = classRankScope; self.schoolRankScope = schoolRankScope; self.sourceRowNumber = sourceRowNumber; self.createdAt = createdAt; self.updatedAt = updatedAt; self.sourceLocations = sourceLocations; self.deletedAt = deletedAt; self.rankOrigin = rankOrigin
         }
 
         private enum CodingKeys: String, CodingKey { case id, assessmentID, studentID, scoreValue, scoreStatus, comment, classRank, schoolRank, classRankScope, schoolRankScope, sourceRowNumber, createdAt, updatedAt, sourceLocations, deletedAt }
@@ -1625,6 +1732,161 @@ private extension EncryptedDatabaseService {
             "ALTER TABLE student_score ADD COLUMN class_rank_scope TEXT NOT NULL DEFAULT 'overall' CHECK (class_rank_scope IN ('overall', 'subject'))",
             "ALTER TABLE student_score ADD COLUMN school_rank_scope TEXT NOT NULL DEFAULT 'overall' CHECK (school_rank_scope IN ('overall', 'subject'))"
         ]
+
+        /// v8 (Stage 0): identity per exam, frozen class, rank origin, import audit,
+        /// subject dictionary, and the assessment/exam knobs that decide how totals
+        /// and averages are computed.
+        static let migrationSeven: [String] = [
+            """
+            CREATE TABLE IF NOT EXISTS subject (
+                subject_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                short_name TEXT,
+                sort_order INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_subject_name ON subject(name)",
+            """
+            CREATE TABLE IF NOT EXISTS subject_alias (
+                alias_id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                alias TEXT NOT NULL,
+                normalized_alias TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(subject_id) REFERENCES subject(subject_id)
+            )
+            """,
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_subject_alias_normalized ON subject_alias(normalized_alias)",
+            """
+            CREATE TABLE IF NOT EXISTS exam_participation (
+                participation_id TEXT PRIMARY KEY,
+                exam_id TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                exam_number TEXT,
+                admission_ticket TEXT,
+                class_id_at_exam TEXT,
+                attendance TEXT NOT NULL DEFAULT 'full'
+                    CHECK (attendance IN ('full', 'partial', 'none')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(exam_id, student_id),
+                UNIQUE(exam_id, admission_ticket),
+                FOREIGN KEY(exam_id) REFERENCES exam(exam_id),
+                FOREIGN KEY(student_id) REFERENCES student(student_id),
+                FOREIGN KEY(class_id_at_exam) REFERENCES school_class(class_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS import_issue (
+                issue_id TEXT PRIMARY KEY,
+                import_id TEXT,
+                exam_id TEXT,
+                assessment_id TEXT,
+                entity_id TEXT,
+                row_number INTEGER,
+                severity TEXT NOT NULL DEFAULT 'error'
+                    CHECK (severity IN ('info', 'warning', 'error')),
+                code TEXT NOT NULL,
+                message TEXT NOT NULL,
+                payload_json TEXT,
+                resolved_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(import_id) REFERENCES import_batch(import_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_import_issue_import ON import_issue(import_id, severity)",
+            "CREATE INDEX IF NOT EXISTS idx_import_issue_row ON import_issue(row_number)",
+            "ALTER TABLE exam ADD COLUMN kind TEXT NOT NULL DEFAULT 'school' CHECK (kind IN ('school', 'grade', 'district', 'league'))",
+            "ALTER TABLE exam ADD COLUMN scope TEXT NOT NULL DEFAULT 'class' CHECK (scope IN ('class', 'grade', 'multi_school'))",
+            "ALTER TABLE exam ADD COLUMN baseline_exam_id TEXT REFERENCES exam(exam_id)",
+            "ALTER TABLE exam ADD COLUMN total_source TEXT NOT NULL DEFAULT 'computed' CHECK (total_source IN ('computed', 'imported', 'both'))",
+            "ALTER TABLE exam ADD COLUMN partial_absent_in_rank INTEGER NOT NULL DEFAULT 1 CHECK (partial_absent_in_rank IN (0, 1))",
+            "ALTER TABLE exam ADD COLUMN absent_in_denominator INTEGER NOT NULL DEFAULT 0 CHECK (absent_in_denominator IN (0, 1))",
+            "ALTER TABLE exam ADD COLUMN unscanned_in_denominator INTEGER NOT NULL DEFAULT 0 CHECK (unscanned_in_denominator IN (0, 1))",
+            "ALTER TABLE assessment ADD COLUMN subject_id TEXT REFERENCES subject(subject_id)",
+            "ALTER TABLE assessment ADD COLUMN pass_score REAL",
+            "ALTER TABLE assessment ADD COLUMN excellent_score REAL",
+            "ALTER TABLE assessment ADD COLUMN counts_in_total INTEGER NOT NULL DEFAULT 1 CHECK (counts_in_total IN (0, 1))",
+            "ALTER TABLE student_score RENAME TO student_score_v6",
+            """
+            CREATE TABLE student_score (
+                score_id TEXT PRIMARY KEY,
+                assessment_id TEXT NOT NULL,
+                participation_id TEXT,
+                student_id TEXT NOT NULL,
+                score_value REAL,
+                score_status TEXT NOT NULL DEFAULT 'scored' CHECK (score_status IN ('scored', 'absent', 'exempt', 'unscanned', 'excluded', 'unscored')),
+                comment TEXT,
+                class_rank INTEGER CHECK (class_rank IS NULL OR class_rank > 0),
+                school_rank INTEGER CHECK (school_rank IS NULL OR school_rank > 0),
+                class_rank_scope TEXT NOT NULL DEFAULT 'overall' CHECK (class_rank_scope IN ('overall', 'subject')),
+                school_rank_scope TEXT NOT NULL DEFAULT 'overall' CHECK (school_rank_scope IN ('overall', 'subject')),
+                rank_origin TEXT NOT NULL DEFAULT 'imported' CHECK (rank_origin IN ('imported', 'computed')),
+                source_row_number INTEGER,
+                source_locations_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT,
+                UNIQUE(assessment_id, student_id),
+                CHECK (
+                    (score_status = 'scored' AND score_value IS NOT NULL)
+                    OR (score_status IN ('absent', 'exempt', 'unscanned', 'excluded', 'unscored') AND score_value IS NULL)
+                ),
+                FOREIGN KEY(assessment_id) REFERENCES assessment(assessment_id),
+                FOREIGN KEY(student_id) REFERENCES student(student_id),
+                FOREIGN KEY(participation_id) REFERENCES exam_participation(participation_id)
+            )
+            """,
+            """
+            INSERT INTO student_score (score_id, assessment_id, student_id, score_value, score_status, comment, class_rank, school_rank, class_rank_scope, school_rank_scope, rank_origin, source_row_number, source_locations_json, created_at, updated_at, deleted_at)
+            SELECT score_id, assessment_id, student_id, score_value, score_status, comment, class_rank, school_rank, class_rank_scope, school_rank_scope, 'imported', source_row_number, source_locations_json, created_at, updated_at, deleted_at
+            FROM student_score_v6
+            """,
+            "DROP TABLE student_score_v6",
+            "CREATE INDEX IF NOT EXISTS idx_student_score_student ON student_score(student_id, assessment_id)",
+            "CREATE INDEX IF NOT EXISTS idx_student_score_active ON student_score(student_id, assessment_id, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_student_score_class_rank ON student_score(assessment_id, class_rank)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_student_score_participation ON student_score(participation_id, assessment_id) WHERE participation_id IS NOT NULL",
+            // Backfill one participation per (exam, student) that already has scores.
+            """
+            INSERT OR IGNORE INTO exam_participation (participation_id, exam_id, student_id, class_id_at_exam, attendance, created_at, updated_at)
+            SELECT 'par_legacy_' || lower(hex(randomblob(8))), a.exam_id, sc.student_id, a.class_id, 'full', datetime('now'), datetime('now')
+            FROM student_score sc
+            JOIN assessment a ON a.assessment_id = sc.assessment_id
+            WHERE a.exam_id IS NOT NULL
+            GROUP BY a.exam_id, sc.student_id
+            """,
+            """
+            UPDATE student_score SET participation_id = (
+                SELECT p.participation_id
+                FROM exam_participation p
+                JOIN assessment a ON a.exam_id = p.exam_id
+                WHERE a.assessment_id = student_score.assessment_id
+                  AND p.student_id = student_score.student_id
+            )
+            WHERE participation_id IS NULL
+              AND assessment_id IN (SELECT assessment_id FROM assessment WHERE exam_id IS NOT NULL)
+            """,
+            // Derive attendance from the subject states that were just backfilled.
+            """
+            UPDATE exam_participation SET attendance = (
+                SELECT CASE
+                    WHEN COUNT(*) = 0 THEN 'full'
+                    WHEN SUM(CASE WHEN sc.score_status = 'absent' THEN 1 ELSE 0 END) = COUNT(*) THEN 'none'
+                    WHEN SUM(CASE WHEN sc.score_status = 'absent' THEN 1 ELSE 0 END) = 0 THEN 'full'
+                    ELSE 'partial'
+                END
+                FROM student_score sc
+                JOIN assessment a ON a.assessment_id = sc.assessment_id
+                WHERE a.exam_id = exam_participation.exam_id
+                  AND sc.student_id = exam_participation.student_id
+                  AND sc.deleted_at IS NULL
+            )
+            """
+        ]
     }
 
     func openAndMigrate() throws {
@@ -1697,7 +1959,7 @@ private extension EncryptedDatabaseService {
 
     func migrateLocked() throws {
         let currentVersion = Int(try scalarIntegerLocked(sql: "PRAGMA user_version") ?? 0)
-        guard currentVersion <= 6 else {
+        guard currentVersion <= 7 else {
             throw DatabaseError.migrationFailed
         }
 
@@ -1773,6 +2035,19 @@ private extension EncryptedDatabaseService {
                 try executeLocked(sql: "BEGIN IMMEDIATE")
                 for statement in SQL.migrationSix { try executeLocked(sql: statement) }
                 try executeLocked(sql: "PRAGMA user_version = 6")
+                try executeLocked(sql: "COMMIT")
+            } catch {
+                try? executeLocked(sql: "ROLLBACK")
+                throw DatabaseError.migrationFailed
+            }
+        }
+
+        let v8Version = Int(try scalarIntegerLocked(sql: "PRAGMA user_version") ?? 0)
+        if v8Version < 7 {
+            do {
+                try executeLocked(sql: "BEGIN IMMEDIATE")
+                for statement in SQL.migrationSeven { try executeLocked(sql: statement) }
+                try executeLocked(sql: "PRAGMA user_version = 7")
                 try executeLocked(sql: "COMMIT")
             } catch {
                 try? executeLocked(sql: "ROLLBACK")
@@ -2175,7 +2450,7 @@ private extension EncryptedDatabaseService {
 
     func fetchScoreLocked(assessmentID: String, studentID: String) throws -> StoredScoreRecord? {
         try queryLocked(
-            sql: "SELECT score_id, assessment_id, student_id, score_value, score_status, comment, class_rank, school_rank, class_rank_scope, school_rank_scope, source_row_number, source_locations_json, created_at, updated_at, deleted_at FROM student_score WHERE assessment_id = ? AND student_id = ? LIMIT 1",
+            sql: "SELECT score_id, assessment_id, participation_id, student_id, score_value, score_status, comment, class_rank, school_rank, class_rank_scope, school_rank_scope, source_row_number, source_locations_json, created_at, updated_at, deleted_at, rank_origin FROM student_score WHERE assessment_id = ? AND student_id = ? LIMIT 1",
             arguments: [.text(assessmentID), .text(studentID)]
         ).compactMap(decodeScore).first
     }
@@ -2254,16 +2529,92 @@ private extension EncryptedDatabaseService {
     }
 
     func insertScoreLocked(_ record: StoredScoreRecord) throws {
+        let record = try scoreWithParticipationLocked(record)
         try executeLocked(
-            sql: "INSERT INTO student_score (score_id, assessment_id, student_id, score_value, score_status, comment, class_rank, school_rank, class_rank_scope, school_rank_scope, source_row_number, created_at, updated_at, source_locations_json, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            arguments: [.text(record.id), .text(record.assessmentID), .text(record.studentID), record.scoreValue.map(SQLiteValue.real) ?? .null, .text(record.scoreStatus), optional(record.comment), optional(record.classRank), optional(record.schoolRank), .text(record.classRankScope.rawValue), .text(record.schoolRankScope.rawValue), optional(record.sourceRowNumber), .text(record.createdAt), .text(record.updatedAt), optional(try encode(record.sourceLocations)), optional(record.deletedAt)]
+            sql: "INSERT INTO student_score (score_id, assessment_id, participation_id, student_id, score_value, score_status, comment, class_rank, school_rank, class_rank_scope, school_rank_scope, source_row_number, created_at, updated_at, source_locations_json, deleted_at, rank_origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            arguments: [.text(record.id), .text(record.assessmentID), optional(record.participationID), .text(record.studentID), record.scoreValue.map(SQLiteValue.real) ?? .null, .text(record.scoreStatus), optional(record.comment), optional(record.classRank), optional(record.schoolRank), .text(record.classRankScope.rawValue), .text(record.schoolRankScope.rawValue), optional(record.sourceRowNumber), .text(record.createdAt), .text(record.updatedAt), optional(try encode(record.sourceLocations)), optional(record.deletedAt), .text(record.rankOrigin)]
         )
+        try refreshAttendanceLocked(participationID: record.participationID)
     }
 
     func updateScoreLocked(_ record: StoredScoreRecord) throws {
+        let record = try scoreWithParticipationLocked(record)
         try executeLocked(
-            sql: "UPDATE student_score SET score_value = ?, score_status = ?, comment = ?, class_rank = ?, school_rank = ?, class_rank_scope = ?, school_rank_scope = ?, source_row_number = ?, updated_at = ?, source_locations_json = ?, deleted_at = ? WHERE score_id = ?",
-            arguments: [record.scoreValue.map(SQLiteValue.real) ?? .null, .text(record.scoreStatus), optional(record.comment), optional(record.classRank), optional(record.schoolRank), .text(record.classRankScope.rawValue), .text(record.schoolRankScope.rawValue), optional(record.sourceRowNumber), .text(record.updatedAt), optional(try encode(record.sourceLocations)), optional(record.deletedAt), .text(record.id)]
+            sql: "UPDATE student_score SET participation_id = ?, score_value = ?, score_status = ?, comment = ?, class_rank = ?, school_rank = ?, class_rank_scope = ?, school_rank_scope = ?, source_row_number = ?, updated_at = ?, source_locations_json = ?, deleted_at = ?, rank_origin = ? WHERE score_id = ?",
+            arguments: [optional(record.participationID), record.scoreValue.map(SQLiteValue.real) ?? .null, .text(record.scoreStatus), optional(record.comment), optional(record.classRank), optional(record.schoolRank), .text(record.classRankScope.rawValue), .text(record.schoolRankScope.rawValue), optional(record.sourceRowNumber), .text(record.updatedAt), optional(try encode(record.sourceLocations)), optional(record.deletedAt), .text(record.rankOrigin), .text(record.id)]
+        )
+        try refreshAttendanceLocked(participationID: record.participationID)
+    }
+
+    /// v8: every score written against an exam-backed assessment must carry a
+    /// participation row. The exam itself is frozen into `class_id_at_exam`, so
+    /// later class moves cannot rewrite history.
+    func scoreWithParticipationLocked(_ record: StoredScoreRecord) throws -> StoredScoreRecord {
+        if record.participationID != nil { return record }
+        guard let assessment = try fetchAssessmentLocked(assessmentID: record.assessmentID),
+              let examID = assessment.examID else { return record }
+        let participationID = try ensureParticipationLocked(
+            examID: examID,
+            studentID: record.studentID,
+            classID: assessment.classID,
+            now: record.updatedAt
+        )
+        return StoredScoreRecord(
+            id: record.id, assessmentID: record.assessmentID, studentID: record.studentID,
+            scoreValue: record.scoreValue, scoreStatus: record.scoreStatus, comment: record.comment,
+            sourceRowNumber: record.sourceRowNumber, createdAt: record.createdAt, updatedAt: record.updatedAt,
+            sourceLocations: record.sourceLocations, classRank: record.classRank, schoolRank: record.schoolRank,
+            classRankScope: record.classRankScope, schoolRankScope: record.schoolRankScope,
+            deletedAt: record.deletedAt, participationID: participationID, rankOrigin: record.rankOrigin
+        )
+    }
+
+    func ensureParticipationLocked(examID: String, studentID: String, classID: String?, now: String) throws -> String {
+        if let row = try queryLocked(
+            sql: "SELECT participation_id FROM exam_participation WHERE exam_id = ? AND student_id = ?",
+            arguments: [.text(examID), .text(studentID)]
+        ).first, let existing = text(row, "participation_id") {
+            return existing
+        }
+        let participationID = Self.opaqueIdentifier(prefix: "par_")
+        try executeLocked(
+            sql: "INSERT INTO exam_participation (participation_id, exam_id, student_id, class_id_at_exam, attendance, created_at, updated_at) VALUES (?, ?, ?, ?, 'full', ?, ?)",
+            arguments: [.text(participationID), .text(examID), .text(studentID), optional(classID), .text(now), .text(now)]
+        )
+        return participationID
+    }
+
+    /// `attendance` is derived from the per-subject states: exempt, unscanned and
+    /// excluded are *not* absences, so only `absent` moves a student off `full`.
+    func refreshAttendanceLocked(participationID: String?) throws {
+        guard let participationID else { return }
+        let rows = try queryLocked(
+            sql: """
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN sc.score_status = 'absent' THEN 1 ELSE 0 END) AS absent_count,
+                       SUM(CASE WHEN sc.score_status = 'scored' THEN 1 ELSE 0 END) AS scored_count
+                FROM student_score sc
+                JOIN assessment a ON a.assessment_id = sc.assessment_id
+                JOIN exam_participation p ON p.exam_id = a.exam_id AND p.student_id = sc.student_id
+                WHERE p.participation_id = ? AND sc.deleted_at IS NULL AND a.status = 'active'
+                """,
+            arguments: [.text(participationID)]
+        )
+        guard let row = rows.first else { return }
+        let total = integer(row, "total").map(Int.init) ?? 0
+        let absent = integer(row, "absent_count").map(Int.init) ?? 0
+        guard total > 0 else { return }
+        let attendance: String
+        if absent == 0 {
+            attendance = "full"
+        } else if absent >= total {
+            attendance = "none"
+        } else {
+            attendance = "partial"
+        }
+        try executeLocked(
+            sql: "UPDATE exam_participation SET attendance = ?, updated_at = ? WHERE participation_id = ?",
+            arguments: [.text(attendance), .text(Self.timestamp()), .text(participationID)]
         )
     }
 
@@ -2284,7 +2635,7 @@ private extension EncryptedDatabaseService {
     func decodeScore(_ row: [String: SQLiteValue]) -> StoredScoreRecord? {
         guard let id = text(row, "score_id"), let assessmentID = text(row, "assessment_id"), let studentID = text(row, "student_id"), let status = text(row, "score_status"), let createdAt = text(row, "created_at"), let updatedAt = text(row, "updated_at") else { return nil }
         let locations = text(row, "source_locations_json").flatMap { try? JSONDecoder().decode([SourceLocation].self, from: Data($0.utf8)) } ?? []
-        return StoredScoreRecord(id: id, assessmentID: assessmentID, studentID: studentID, scoreValue: real(row, "score_value"), scoreStatus: status, comment: text(row, "comment"), sourceRowNumber: integer(row, "source_row_number").map(Int.init), createdAt: createdAt, updatedAt: updatedAt, sourceLocations: locations, classRank: integer(row, "class_rank").map(Int.init), schoolRank: integer(row, "school_rank").map(Int.init), classRankScope: text(row, "class_rank_scope").flatMap(GradeRankScope.init(rawValue:)) ?? .overall, schoolRankScope: text(row, "school_rank_scope").flatMap(GradeRankScope.init(rawValue:)) ?? .overall, deletedAt: text(row, "deleted_at"))
+        return StoredScoreRecord(id: id, assessmentID: assessmentID, studentID: studentID, scoreValue: real(row, "score_value"), scoreStatus: status, comment: text(row, "comment"), sourceRowNumber: integer(row, "source_row_number").map(Int.init), createdAt: createdAt, updatedAt: updatedAt, sourceLocations: locations, classRank: integer(row, "class_rank").map(Int.init), schoolRank: integer(row, "school_rank").map(Int.init), classRankScope: text(row, "class_rank_scope").flatMap(GradeRankScope.init(rawValue:)) ?? .overall, schoolRankScope: text(row, "school_rank_scope").flatMap(GradeRankScope.init(rawValue:)) ?? .overall, deletedAt: text(row, "deleted_at"), participationID: text(row, "participation_id"), rankOrigin: text(row, "rank_origin") ?? "imported")
     }
 
     func toPublicClass(_ record: StoredClassRecord) -> SchoolClassSummary {
@@ -2689,6 +3040,16 @@ private extension EncryptedDatabaseService {
 
     func insertImportBatchAssessmentLocked(importID: String, assessmentID: String, scoreDefinitionID: String) throws {
         try executeLocked(sql: "INSERT INTO import_batch_assessment (import_id, assessment_id, score_definition_id) VALUES (?, ?, ?)", arguments: [.text(importID), .text(assessmentID), .text(scoreDefinitionID)])
+    }
+
+    func insertImportIssueLocked(importID: String?, severity: String, code: String, message: String, rowNumber: Int?, entityID: String?, examID: String? = nil, assessmentID: String? = nil) throws {
+        try executeLocked(
+            sql: "INSERT INTO import_issue (issue_id, import_id, exam_id, assessment_id, entity_id, row_number, severity, code, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            arguments: [
+                .text(Self.opaqueIdentifier(prefix: "iss_")), optional(importID), optional(examID), optional(assessmentID),
+                optional(entityID), optional(rowNumber), .text(severity), .text(code), .text(message), .text(Self.timestamp())
+            ]
+        )
     }
 
     func insertChangeEventLocked(entityType: String, entityID: String, operation: String, beforeJSON: String?, afterJSON: String?, importID: String?, sourceLocationsJSON: String? = nil) throws {

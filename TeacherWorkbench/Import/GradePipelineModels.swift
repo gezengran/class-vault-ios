@@ -212,9 +212,12 @@ public struct GradeImportMappingPlan: Codable, Hashable, Sendable {
     public var columnRoles: [String: GradeColumnRole]
     public var scoreDefinitions: [ScoreDefinition]
     public var metadata: GradeExamMetadata
+    /// 每列角色判定的把握（0–1）。缺失表示按 1.0 处理（旧数据/手动计划）。
+    public var columnConfidence: [String: Double]?
 
-    public init(selection: TableSelection, columnRoles: [String: GradeColumnRole] = [:], scoreDefinitions: [ScoreDefinition] = [], metadata: GradeExamMetadata) {
+    public init(selection: TableSelection, columnRoles: [String: GradeColumnRole] = [:], scoreDefinitions: [ScoreDefinition] = [], metadata: GradeExamMetadata, columnConfidence: [String: Double]? = nil) {
         self.selection = selection; self.columnRoles = columnRoles; self.scoreDefinitions = scoreDefinitions; self.metadata = metadata
+        self.columnConfidence = columnConfidence
     }
 
     public mutating func removeScoreDefinition(id: String) {

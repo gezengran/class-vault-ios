@@ -178,6 +178,10 @@ public enum ScoreStatus: String, CaseIterable, Codable, Hashable, Sendable {
     case scored
     case absent
     case exempt
+    /// 扫描失败：文件里写作「未扫，不计排名」，没有分值，也不进排名与分母。
+    case unscanned
+    /// 被剔除：文件里写作「5，剔除」，保留原值信息但按不参与统计处理。
+    case excluded
     case unscored
 
     public var displayName: String {
@@ -185,9 +189,17 @@ public enum ScoreStatus: String, CaseIterable, Codable, Hashable, Sendable {
         case .scored: "已评分"
         case .absent: "缺考"
         case .exempt: "免考"
+        case .unscanned: "未扫"
+        case .excluded: "剔除"
         case .unscored: "未录入"
         }
     }
+
+    /// 只有 `scored` 带分值，其余状态在库里必须是 NULL。
+    public var isScored: Bool { self == .scored }
+
+    /// 缺考/免考/未扫/剔除都不计入均分与及格率分母。
+    public var isExcludedFromStatistics: Bool { self != .scored }
 }
 
 public enum GradeRankScope: String, CaseIterable, Codable, Hashable, Sendable {
@@ -241,7 +253,7 @@ public struct StudentGradeHistoryItem: Identifiable, Codable, Hashable, Sendable
 
     public var displayScore: String {
         switch scoreStatus {
-        case .absent, .exempt:
+        case .absent, .exempt, .unscanned, .excluded:
             return scoreStatus.displayName
         case .unscored:
             return ""
@@ -286,7 +298,7 @@ public struct GradebookCell: Codable, Hashable, Sendable {
     }
 
     public var displayValue: String {
-        if let scoreStatus, scoreStatus == .absent || scoreStatus == .exempt { return scoreStatus.displayName }
+        if let scoreStatus, scoreStatus.isExcludedFromStatistics { return scoreStatus.displayName }
         if scoreStatus == .unscored { return "" }
         guard let scoreValue else { return "" }
         return scoreValue.rounded() == scoreValue ? String(Int(scoreValue)) : String(scoreValue)
@@ -315,17 +327,21 @@ public struct GradeScoreEdit: Codable, Hashable, Sendable {
     public let studentID: String
     public let scoreValue: Double?
     public let scoreStatus: ScoreStatus
+    /// `nil` = 不修改已有评语；空字符串/纯空白 = 清除；非空 = 替换。
+    /// 编辑器总是显式传入当前文本，其他调用方可以省略。
+    public let comment: String?
     public let classRank: Int?
     public let schoolRank: Int?
     public let classRankScope: GradeRankScope
     public let schoolRankScope: GradeRankScope
     public let expectedUpdatedAt: String?
 
-    public init(assessmentID: String, studentID: String, scoreValue: Double?, scoreStatus: ScoreStatus, classRank: Int?, schoolRank: Int?, classRankScope: GradeRankScope = .overall, schoolRankScope: GradeRankScope = .overall, expectedUpdatedAt: String?) {
+    public init(assessmentID: String, studentID: String, scoreValue: Double?, scoreStatus: ScoreStatus, comment: String? = nil, classRank: Int?, schoolRank: Int?, classRankScope: GradeRankScope = .overall, schoolRankScope: GradeRankScope = .overall, expectedUpdatedAt: String?) {
         self.assessmentID = assessmentID
         self.studentID = studentID
         self.scoreValue = scoreValue
         self.scoreStatus = scoreStatus
+        self.comment = comment
         self.classRank = classRank
         self.schoolRank = schoolRank
         self.classRankScope = classRankScope
@@ -333,7 +349,7 @@ public struct GradeScoreEdit: Codable, Hashable, Sendable {
         self.expectedUpdatedAt = expectedUpdatedAt
     }
 
-    private enum CodingKeys: String, CodingKey { case assessmentID, studentID, scoreValue, scoreStatus, classRank, schoolRank, classRankScope, schoolRankScope, expectedUpdatedAt }
+    private enum CodingKeys: String, CodingKey { case assessmentID, studentID, scoreValue, scoreStatus, comment, classRank, schoolRank, classRankScope, schoolRankScope, expectedUpdatedAt }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -342,6 +358,7 @@ public struct GradeScoreEdit: Codable, Hashable, Sendable {
             studentID: try values.decode(String.self, forKey: .studentID),
             scoreValue: try values.decodeIfPresent(Double.self, forKey: .scoreValue),
             scoreStatus: try values.decode(ScoreStatus.self, forKey: .scoreStatus),
+            comment: try values.decodeIfPresent(String.self, forKey: .comment),
             classRank: try values.decodeIfPresent(Int.self, forKey: .classRank),
             schoolRank: try values.decodeIfPresent(Int.self, forKey: .schoolRank),
             classRankScope: try values.decodeIfPresent(GradeRankScope.self, forKey: .classRankScope) ?? .overall,

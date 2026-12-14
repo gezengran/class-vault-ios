@@ -123,6 +123,10 @@ public final class SQLiteStudentRepository: StudentRepository, GradeRepository, 
         try database.listExams(classID: classID)
     }
 
+    public func deleteExamIfEmpty(examID: String) throws {
+        try database.deleteExamIfEmpty(examID: examID)
+    }
+
     public func gradeResolutionStudents(classID: String) throws -> [GradeStudentCandidate] {
         try database.gradeResolutionStudents(classID: classID)
     }

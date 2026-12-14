@@ -6,8 +6,9 @@ enum AppTheme {
     static let secondarySurface = Color(uiColor: .tertiarySystemGroupedBackground)
     static let accent = Color(red: 0.08, green: 0.40, blue: 0.78)
     static let accentDark = Color(red: 0.04, green: 0.25, blue: 0.55)
-    static let success = Color(red: 0.12, green: 0.55, blue: 0.36)
+    static let success = Color(red: 0x13 / 255, green: 0x70 / 255, blue: 0x2F / 255)
     static let warning = Color(red: 0.85, green: 0.48, blue: 0.08)
+    static let danger = Color(red: 0x9F / 255, green: 0x12 / 255, blue: 0x39 / 255)
     static let cornerRadius: CGFloat = 22
 
     static let heroGradient = LinearGradient(

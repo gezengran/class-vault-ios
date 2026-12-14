@@ -385,7 +385,7 @@ public struct GradeImportAliasDictionary: Sendable {
             (.studentID, Self.defaultAliases[.studentID] ?? []),
             (.studentNumber, Self.defaultAliases[.studentNumber] ?? []),
             (.name, (Self.defaultAliases[.name] ?? []) + ["学生名称"]),
-            (.className, ["班级", "班名", "行政班", "所在班级", "class", "class_name"])
+            (.className, Array(GradeHeaderLexicon.className))
         ]
         let matches = identityAliases.filter { field, aliases in
             let exactAlias = aliases.contains { alias in normalizedCandidates.contains(ValueNormalizer.normalizedHeader(alias)) }
@@ -407,6 +407,21 @@ public struct GradeImportAliasDictionary: Sendable {
         .status: ["状态", "成绩状态", "考勤状态", "score status", "score_status"],
         .comment: ["备注", "评语", "说明", "comment", "备注说明"]
     ]
+}
+
+/// 所有“表头词 → 列角色”的词表集中在这里，新增同义词只改这一处。
+/// 不枚举具体科目（语文/数学是自由文本），只枚举角色词根。
+public enum GradeHeaderLexicon {
+    public static let score: Set<String> = ["成绩", "分数", "得分", "总分", "score", "scorevalue"]
+    public static let total: Set<String> = ["总分", "总成绩", "total", "totalscore"]
+    public static let subject: Set<String> = ["学科", "学科名称", "考试学科", "科目", "科目名称", "考试科目", "考试科目名称", "课程", "课程名称", "course"]
+    public static let status: Set<String> = ["状态", "成绩状态", "考勤状态", "scorestatus"]
+    public static let comment: Set<String> = ["备注", "评语", "说明", "comment"]
+    public static let className: Set<String> = ["班级", "班名", "行政班", "所在班级", "班级名称", "class", "class_name", "classname"]
+    public static let classRank: Set<String> = ["班名次", "班级名次", "班内名次", "全班名次", "本班名次", "班排名", "班级排名", "班内排名", "本班排名", "班次", "班级次", "classrank", "classranking"]
+    public static let schoolRank: Set<String> = ["校名次", "学校名次", "校内名次", "全校名次", "校排名", "学校排名", "校内排名", "学校内排名", "校次", "学校次", "全校次", "schoolrank", "schoolranking"]
+    public static let changeMarkers: [String] = ["进退步", "升降", "变化"]
+    public static let nonGrade: Set<String> = ["序号", "序", "排名", "名次", "排名号", "row", "rownum", "ordinal", "rank", "校名", "学校名", "学校名称", "school", "schoolname", "准考证号", "准考证号码", "考号", "准考证", "自定义考号", "考生号", "报名号", "admissionticketnumber", "examticketnumber"]
 }
 
 public enum GradeImportMode: String, CaseIterable, Codable, Hashable, Sendable {

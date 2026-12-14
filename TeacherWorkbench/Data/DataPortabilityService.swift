@@ -458,13 +458,12 @@ public final class ExportService: DataExportService, @unchecked Sendable {
                 rows.append(["student"] + studentValues + Array(repeating: "", count: contactHeaders.count - 1))
             } else {
                 for contact in matchingContacts {
-                    rows.append(
-                        ["student_contact"] + studentValues + [
-                            contact.contactID, contact.studentID, contact.name ?? "", contact.relation ?? "",
-                            contact.phone ?? "", contact.contactRole, contact.contactOrder.map(String.init) ?? "",
-                            contact.isPrimary ? "true" : "false"
-                        ]
-                    )
+                    let contactValues = [
+                        contact.contactID, contact.studentID, contact.name ?? "", contact.relation ?? "",
+                        contact.phone ?? "", contact.contactRole, contact.contactOrder.map(String.init) ?? "",
+                        contact.isPrimary ? "true" : "false"
+                    ]
+                    rows.append(["student_contact"] + studentValues + contactValues)
                 }
             }
         }
@@ -499,6 +498,8 @@ public final class ExportService: DataExportService, @unchecked Sendable {
         switch cell.scoreStatus {
         case .absent: return "缺考"
         case .exempt: return "免考"
+        case .unscanned: return "未扫，不计排名"
+        case .excluded: return "剔除"
         case .scored: return cell.displayValue
         case .unscored: return ""
         case .none: return ""

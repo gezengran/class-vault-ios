@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Normalizes the deliberately small, one-class/one-assessment grade file.
@@ -169,5 +170,123 @@ public struct GradeImportService: Sendable {
 
     private func format(_ value: Double) -> String {
         value.rounded() == value ? String(Int(value)) : String(value)
+    }
+}
+
+// MARK: - 已确认的列布局
+
+/// 用户确认过一次的“表头 → 列角色”布局。同一学校/平台下次导出同样的表头时直接套用，
+/// 避免重复推断；表头变了签名就变，不会误用旧布局。
+public struct GradeImportLayoutProfile: Codable, Hashable, Sendable {
+    public struct Definition: Codable, Hashable, Sendable {
+        public var label: String
+        public var kind: AssessmentKind
+        public var maximumScore: Double
+        public init(label: String, kind: AssessmentKind, maximumScore: Double) {
+            self.label = label; self.kind = kind; self.maximumScore = maximumScore
+        }
+    }
+
+    public var signature: String
+    public var sheetName: String
+    public var headerLabels: [String]
+    public var roles: [String: GradeColumnRole]
+    public var definitions: [String: Definition]
+    public var savedAt: Date
+
+    public init(signature: String, sheetName: String, headerLabels: [String], roles: [String: GradeColumnRole], definitions: [String: Definition], savedAt: Date) {
+        self.signature = signature; self.sheetName = sheetName; self.headerLabels = headerLabels
+        self.roles = roles; self.definitions = definitions; self.savedAt = savedAt
+    }
+}
+
+public struct GradeImportLayoutStore {
+    private let defaults: UserDefaults
+    private let storageKey = "classvault.gradeLayoutProfiles.v1"
+    private let limit = 30
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    public static func signature(sheetName: String, columns: [SourceColumn]) -> String {
+        let payload = ([sheetName] + columns.map(\.displayLabel)).joined(separator: "\u{1F}")
+        return SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func profile(for signature: String) -> GradeImportLayoutProfile? {
+        load()[signature]
+    }
+
+    public func save(_ profile: GradeImportLayoutProfile) {
+        var profiles = load()
+        profiles[profile.signature] = profile
+        let trimmed = profiles.values
+            .sorted { $0.savedAt > $1.savedAt }
+            .prefix(limit)
+        let kept = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.signature, $0) })
+        guard let data = try? JSONEncoder().encode(kept) else { return }
+        defaults.set(data, forKey: storageKey)
+    }
+
+    /// 只保存带成绩列的布局；没有成绩列的文件（名单、统计表）不值得记忆。
+    public func makeProfile(plan: GradeImportMappingPlan, sheetName: String, columns: [SourceColumn]) -> GradeImportLayoutProfile? {
+        let hasScore = plan.columnRoles.values.contains { role in
+            if case .score = role { return true }
+            return false
+        }
+        guard hasScore else { return nil }
+        let definitions = Dictionary(uniqueKeysWithValues: plan.scoreDefinitions.map { definition in
+            (definition.id, GradeImportLayoutProfile.Definition(label: definition.label, kind: definition.kind, maximumScore: definition.maximumScore))
+        })
+        return GradeImportLayoutProfile(
+            signature: Self.signature(sheetName: sheetName, columns: columns),
+            sheetName: sheetName,
+            headerLabels: columns.map(\.displayLabel),
+            roles: plan.columnRoles,
+            definitions: definitions,
+            savedAt: Date()
+        )
+    }
+
+    /// 把旧布局套到新计划上；只覆盖布局里出现过的列，新增列保留自动识别结果。
+    public func applying(_ profile: GradeImportLayoutProfile, to plan: GradeImportMappingPlan) -> GradeImportMappingPlan {
+        var plan = plan
+        var definitions = plan.scoreDefinitions
+        for (id, snapshot) in profile.definitions {
+            if let index = definitions.firstIndex(where: { $0.id == id }) {
+                definitions[index].label = snapshot.label
+                definitions[index].kind = snapshot.kind
+                definitions[index].maximumScore = snapshot.maximumScore
+            } else {
+                definitions.append(ScoreDefinition(id: id, label: snapshot.label, kind: snapshot.kind, maximumScore: snapshot.maximumScore))
+            }
+        }
+        var roles = plan.columnRoles
+        for (columnID, role) in profile.roles {
+            if case .score(let id) = role, !definitions.contains(where: { $0.id == id }) { continue }
+            roles[columnID] = role
+        }
+        let usedDefinitionIDs = Set(roles.values.compactMap { role -> String? in
+            switch role {
+            case .score(let id), .status(let id), .comment(let id): return id
+            default: return nil
+            }
+        })
+        definitions.removeAll { !usedDefinitionIDs.contains($0.id) }
+        plan.columnRoles = roles
+        plan.scoreDefinitions = definitions
+        var confidence = plan.columnConfidence ?? [:]
+        for columnID in profile.roles.keys { confidence[columnID] = 1.0 }
+        plan.columnConfidence = confidence
+        return plan
+    }
+
+    private func load() -> [String: GradeImportLayoutProfile] {
+        guard let data = defaults.data(forKey: storageKey),
+              let profiles = try? JSONDecoder().decode([String: GradeImportLayoutProfile].self, from: data) else {
+            return [:]
+        }
+        return profiles
     }
 }

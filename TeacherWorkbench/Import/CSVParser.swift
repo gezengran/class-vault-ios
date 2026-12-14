@@ -108,7 +108,7 @@ public enum CSVParser {
                 case ",":
                     record.append(field)
                     field = ""
-                case "\n":
+                case "\n", "\r\n", "\r":
                     if field.last == "\r" {
                         field.removeLast()
                     }

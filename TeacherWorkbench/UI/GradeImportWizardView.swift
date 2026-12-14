@@ -11,6 +11,7 @@ struct GradeImportWizardView: View {
     @State private var preview: GradeImportPipelinePreview?
     @State private var errorMessage: String?
     @State private var isShowingConfirmation = false
+    @State private var usedSavedLayout = false
 
     init(
         viewModel: GradeViewModel,
@@ -43,10 +44,24 @@ struct GradeImportWizardView: View {
             confirmedClassName: viewModel.classes.first(where: { $0.id == initialClassID })?.name,
             nameMatchingEnabled: true
         )
-        _mapping = State(initialValue: pipeline.proposedMapping(for: selection, in: proposal.workbook, metadata: metadata))
+        let columns = pipeline.columns(for: selection, in: proposal.workbook)
+        var plan = pipeline.proposedMapping(for: selection, in: proposal.workbook, metadata: metadata)
+        let sheetName = worksheet?.displayName ?? proposal.workbook.sourceFilename ?? ""
+        var reused = false
+        let store = GradeImportLayoutStore()
+        let signature = GradeImportLayoutStore.signature(sheetName: sheetName, columns: columns)
+        if let profile = store.profile(for: signature), profile.headerLabels == columns.map(\.displayLabel) {
+            plan = store.applying(profile, to: plan)
+            reused = true
+        }
+        _mapping = State(initialValue: plan)
+        _usedSavedLayout = State(initialValue: reused)
     }
 
     private var pipeline: GradeImportPipeline { GradeImportPipeline() }
+    private var sheetName: String {
+        proposal.workbook.worksheets.first(where: { $0.id == mapping.selection.worksheetID })?.displayName ?? proposal.workbook.sourceFilename ?? ""
+    }
     private var selectedClassName: String { viewModel.classes.first(where: { $0.id == initialClassID })?.name ?? "未选择班级" }
     private var canConfirm: Bool { preview?.commitPlan != nil }
     private var resolvedStudentCount: Int {
@@ -93,7 +108,12 @@ struct GradeImportWizardView: View {
             }
             .confirmationDialog("确认导入成绩？", isPresented: $isShowingConfirmation, titleVisibility: .visible) {
                 Button("导入 \(plannedWriteCount) 条成绩或名次") {
-                    if let plan = preview?.commitPlan { onConfirm(plan) }
+                    if let plan = preview?.commitPlan {
+                        if let profile = GradeImportLayoutStore().makeProfile(plan: mapping, sheetName: sheetName, columns: preview?.columns ?? []) {
+                            GradeImportLayoutStore().save(profile)
+                        }
+                        onConfirm(plan)
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -118,6 +138,11 @@ struct GradeImportWizardView: View {
                     .font(.headline.weight(.semibold))
                 Text("班级：\(selectedClassName)")
                     .font(.subheadline)
+                if usedSavedLayout {
+                    Label("已套用上次确认的列映射（表头一致）", systemImage: "wand.and.stars")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.accent)
+                }
                 if let candidate = proposal.candidates.first {
                     Text("已自动选择“\(proposal.workbook.worksheets.first(where: { $0.id == candidate.selection.worksheetID })?.displayName ?? "工作表")”；表头第 \(candidate.selection.headerRows.lowerBound)–\(candidate.selection.headerRows.upperBound) 行，数据第 \(candidate.selection.dataRows.lowerBound)–\(candidate.selection.dataRows.upperBound) 行。")
                         .font(.footnote)

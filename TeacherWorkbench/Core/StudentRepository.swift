@@ -24,6 +24,7 @@ public protocol StudentRepository: AnyObject {
 public protocol GradeRepository: AnyObject {
     func listClasses() throws -> [SchoolClassSummary]
     func listExams(classID: String) throws -> [ExamSummary]
+    func deleteExamIfEmpty(examID: String) throws
     func listAssessments(classID: String) throws -> [AssessmentSummary]
     func archivedAssessments(classID: String) throws -> [AssessmentSummary]
     func gradeResolutionStudents(classID: String) throws -> [GradeStudentCandidate]
