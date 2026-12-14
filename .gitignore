@@ -15,3 +15,11 @@ xcuserdata/
 *.xlsx
 *.xls
 *.numbers
+
+# Design artifacts that embed sample student names/scores stay local.
+docs/ui/*.html
+docs/ui/preview/
+docs/grade-model.excalidraw
+docs/grade-model.png
+docs/ui-redesign.md
+docs/ui-review-response.md
