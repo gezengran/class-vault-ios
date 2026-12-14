@@ -7,9 +7,9 @@ final class TeacherWorkbenchTests: XCTestCase {
         try withDatabase { database, _ in
             XCTAssertEqual(
                 Set(try database.tableNames()),
-                Set(["student", "parent_contact", "import_batch", "change_event", "school_class", "student_class_membership", "assessment", "student_score", "exam", "import_batch_assessment"])
+                Set(["student", "parent_contact", "import_batch", "change_event", "school_class", "student_class_membership", "assessment", "student_score", "exam", "import_batch_assessment", "subject", "subject_alias", "exam_participation", "import_issue"])
             )
-            XCTAssertEqual(try database.databaseSchemaVersion(), 5)
+            XCTAssertEqual(try database.databaseSchemaVersion(), 7)
             XCTAssertNotNil(try database.cipherVersion())
 
             let bytes = try Data(contentsOf: database.databaseURL)
@@ -43,25 +43,37 @@ final class TeacherWorkbenchTests: XCTestCase {
         let legacyAssessment = try XCTUnwrap(repository.listAssessments(classID: schoolClass.id).first(where: { $0.id == legacyResult.assessmentID }))
         let legacyScore = try XCTUnwrap(repository.studentGradeHistory(studentID: student.id).first(where: { $0.assessmentID == legacyAssessment.id }))
 
-        try repository.database.executeSQLForTesting("""
+        // Rebuild a genuine pre-v3 schema instead of dropping individual columns.
+        // Columns can be dropped, but migrations re-add them with plain ALTER
+        // TABLE, so a half-downgraded schema made the rebuild fail on duplicates
+        // and hid the real v2 -> latest path.
+        let database = repository.database
+        try database.executeSQLForTesting("""
         PRAGMA foreign_keys = OFF;
-        DROP INDEX idx_import_batch_assessment_assessment;
-        DROP INDEX idx_assessment_exam;
-        DROP INDEX idx_exam_class_date;
-        DROP TABLE import_batch_assessment;
-        DROP TABLE exam;
-        ALTER TABLE assessment DROP COLUMN exam_id;
-        ALTER TABLE assessment DROP COLUMN kind;
-        ALTER TABLE student_score DROP COLUMN source_locations_json;
-        ALTER TABLE change_event DROP COLUMN source_locations_json;
-        PRAGMA user_version = 2;
+        CREATE TEMP TABLE keep_student AS SELECT * FROM student;
+        CREATE TEMP TABLE keep_class AS SELECT * FROM school_class;
+        CREATE TEMP TABLE keep_membership AS SELECT * FROM student_class_membership;
+        CREATE TEMP TABLE keep_assessment AS SELECT assessment_id, class_id, title, subject, assessment_date, school_term, maximum_score, status, created_at, updated_at FROM assessment;
+        CREATE TEMP TABLE keep_score AS SELECT score_id, assessment_id, student_id, score_value, score_status, comment, source_row_number, created_at, updated_at FROM student_score;
+        """)
+        for table in try database.tableNames() {
+            try database.executeSQLForTesting("DROP TABLE IF EXISTS \(table)")
+        }
+        for statement in database.migrationStatementsForTesting(upTo: 2) { try database.executeSQLForTesting(statement) }
+        try database.executeSQLForTesting("""
+        INSERT INTO student SELECT * FROM keep_student;
+        INSERT INTO school_class SELECT * FROM keep_class;
+        INSERT INTO student_class_membership SELECT * FROM keep_membership;
+        INSERT INTO assessment (assessment_id, class_id, title, subject, assessment_date, school_term, maximum_score, status, created_at, updated_at) SELECT * FROM keep_assessment;
+        INSERT INTO student_score (score_id, assessment_id, student_id, score_value, score_status, comment, source_row_number, created_at, updated_at) SELECT * FROM keep_score;
         PRAGMA foreign_keys = ON;
+        PRAGMA user_version = 2;
         """)
         XCTAssertEqual(try repository.database.databaseSchemaVersion(), 2)
 
         try repository.database.createEncryptedSnapshot(to: snapshotURL, encryptionKey: key)
         let restored = try SQLiteStudentRepository(databaseURL: snapshotURL, keyStore: FixedDatabaseKeyStore(key: key))
-        XCTAssertEqual(try restored.database.databaseSchemaVersion(), 5)
+        XCTAssertEqual(try restored.database.databaseSchemaVersion(), 7)
         let restoredAssessment = try XCTUnwrap(restored.listAssessments(classID: schoolClass.id).first(where: { $0.id == legacyAssessment.id }))
         let restoredHistory = try XCTUnwrap(restored.studentGradeHistory(studentID: student.id).first(where: { $0.assessmentID == legacyAssessment.id }))
         XCTAssertEqual(restoredAssessment.title, legacyAssessment.title)
@@ -74,7 +86,7 @@ final class TeacherWorkbenchTests: XCTestCase {
         XCTAssertEqual(restoredHistory.id, legacyScore.id)
 
         try repository.database.migrateForTesting()
-        XCTAssertEqual(try repository.database.databaseSchemaVersion(), 5)
+        XCTAssertEqual(try repository.database.databaseSchemaVersion(), 7)
         let migratedAssessment = try XCTUnwrap(repository.listAssessments(classID: schoolClass.id).first(where: { $0.id == legacyAssessment.id }))
         XCTAssertNil(migratedAssessment.examID)
         XCTAssertEqual(migratedAssessment.kind, .subjectScore)
@@ -307,6 +319,38 @@ final class TeacherWorkbenchTests: XCTestCase {
         XCTAssertEqual(StudentGenderAppearance(gender: nil), .other)
     }
 
+    func testCSVDecoderHandlesCRLFLineEndings() throws {
+        let text = "学号,姓名\r\n260801,卞祎辰\r\n260802,赵子轩\r\n"
+        let workbook = try RawWorkbookDecoder().decode(data: Data(text.utf8), filename: "crlf.csv")
+        XCTAssertEqual(workbook.worksheets.first?.rowBounds, 1...3)
+        XCTAssertEqual(workbook.worksheets.first?.columnBounds, 1...2)
+    }
+
+    func testPinyinSortKeyOrdersChineseNames() {
+        let names = ["刘文轩", "华奕婷", "卞祎辰", "吴坤锐"]
+        let sorted = names.sorted {
+            ValueNormalizer.pinyinSortKey($0) < ValueNormalizer.pinyinSortKey($1)
+        }
+        XCTAssertEqual(sorted, ["卞祎辰", "华奕婷", "刘文轩", "吴坤锐"])
+        XCTAssertLessThan(ValueNormalizer.pinyinSortKey("刘"), ValueNormalizer.pinyinSortKey("吴"))
+        XCTAssertLessThan(ValueNormalizer.pinyinSortKey("卞"), ValueNormalizer.pinyinSortKey("华"))
+    }
+
+    func testPinyinComparatorUsesStudentNumberAsTieBreaker() {
+        XCTAssertTrue(ValueNormalizer.isOrderedBeforeByPinyin(
+            nameA: "张伟", numberA: "01", nameB: "张伟", numberB: "02"
+        ))
+        XCTAssertFalse(ValueNormalizer.isOrderedBeforeByPinyin(
+            nameA: "张伟", numberA: "02", nameB: "张伟", numberB: "01"
+        ))
+        XCTAssertTrue(ValueNormalizer.isOrderedBeforeByPinyin(
+            nameA: "张伟", numberA: "01", nameB: "张伟", numberB: nil
+        ))
+        XCTAssertFalse(ValueNormalizer.isOrderedBeforeByPinyin(
+            nameA: "张伟", numberA: nil, nameB: "张伟", numberB: "01"
+        ))
+    }
+
     func testGradeImportSupportsZeroAbsentAndBlankPreservation() throws {
         try withRepository { repository, _ in
             let firstURL = try writeSyntheticCSV("""
@@ -510,7 +554,7 @@ final class TeacherWorkbenchTests: XCTestCase {
             mapping.columnRoles[column.id].map { (column.column, $0) }
         })
 
-        XCTAssertEqual(definitions.count, 2)
+        XCTAssertEqual(definitions.count, 3)
         XCTAssertEqual(roles[3], .score(scoreDefinitionID: mathID))
         XCTAssertEqual(roles[4], .status(scoreDefinitionID: mathID))
         XCTAssertEqual(roles[5], .comment(scoreDefinitionID: mathID))
@@ -663,6 +707,191 @@ final class TeacherWorkbenchTests: XCTestCase {
             XCTAssertEqual(historyA.first(where: { $0.subject == "英语" })?.scoreValue, 18)
             XCTAssertEqual(historyA.first(where: { $0.kind == .total })?.scoreValue, 110)
             XCTAssertTrue(history.allSatisfy { $0.examID == assessments.first?.examID })
+        }
+    }
+
+    /// v8: a grade write resolves the participation row for (exam, student),
+    /// freezes the class at exam time, and derives attendance from the subjects.
+    func testV8ParticipationLifecycleAcrossSubjects() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            PAR-001,参与学生甲,初一（8）班
+            PAR-002,参与学生乙,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+            let studentA = try XCTUnwrap(repository.listStudents(search: "PAR-001", className: nil).first)
+            let studentB = try XCTUnwrap(repository.listStudents(search: "PAR-002", className: nil).first)
+
+            let now = "2026-10-01T08:00:00Z"
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO exam (exam_id, class_id, title, exam_date, school_term, status, created_at, updated_at)
+                VALUES ('exam-v8', '\(schoolClass.id)', '期末考试', '2026-10-01', '2026 秋', 'active', '\(now)', '\(now)')
+                """)
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO assessment (assessment_id, class_id, title, subject, assessment_date, school_term, maximum_score, status, created_at, updated_at, exam_id, kind)
+                VALUES ('asm-math', '\(schoolClass.id)', '数学', '数学', '2026-10-01', '2026 秋', 120, 'active', '\(now)', '\(now)', 'exam-v8', 'subject_score')
+                """)
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO assessment (assessment_id, class_id, title, subject, assessment_date, school_term, maximum_score, status, created_at, updated_at, exam_id, kind)
+                VALUES ('asm-chinese', '\(schoolClass.id)', '语文', '语文', '2026-10-01', '2026 秋', 120, 'active', '\(now)', '\(now)', 'exam-v8', 'subject_score')
+                """)
+            XCTAssertEqual(try repository.listAssessments(classID: schoolClass.id).count, 2)
+
+            try repository.saveGradeScore(GradeScoreEdit(assessmentID: "asm-math", studentID: studentA.id, scoreValue: 95, scoreStatus: .scored, classRank: 1, schoolRank: 3, expectedUpdatedAt: nil))
+            try repository.saveGradeScore(GradeScoreEdit(assessmentID: "asm-chinese", studentID: studentA.id, scoreValue: 88, scoreStatus: .scored, classRank: 2, schoolRank: 9, expectedUpdatedAt: nil))
+            try repository.saveGradeScore(GradeScoreEdit(assessmentID: "asm-math", studentID: studentB.id, scoreValue: nil, scoreStatus: .absent, classRank: nil, schoolRank: nil, expectedUpdatedAt: nil))
+            try repository.saveGradeScore(GradeScoreEdit(assessmentID: "asm-chinese", studentID: studentB.id, scoreValue: 90, scoreStatus: .scored, classRank: 1, schoolRank: 7, expectedUpdatedAt: nil))
+
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM exam_participation WHERE exam_id = 'exam-v8'"), 2)
+            XCTAssertEqual(try repository.database.scalarTextForTesting("SELECT class_id_at_exam FROM exam_participation WHERE exam_id = 'exam-v8' AND student_id = ?", arguments: [studentA.id]), schoolClass.id)
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM student_score WHERE participation_id IS NULL"), 0)
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM student_score WHERE rank_origin = 'imported'"), 4)
+
+            XCTAssertEqual(try repository.database.scalarTextForTesting("SELECT attendance FROM exam_participation WHERE exam_id = 'exam-v8' AND student_id = ?", arguments: [studentA.id]), "full")
+            XCTAssertEqual(try repository.database.scalarTextForTesting("SELECT attendance FROM exam_participation WHERE exam_id = 'exam-v8' AND student_id = ?", arguments: [studentB.id]), "partial")
+
+            // Re-saving the same score must update the row, not create a second one.
+            let gradebook = try repository.classGradebook(classID: schoolClass.id)
+            let existingCell = gradebook.students.first { $0.student.id == studentA.id }?.scores.first { $0.assessmentID == "asm-math" }
+            try repository.saveGradeScore(GradeScoreEdit(assessmentID: "asm-math", studentID: studentA.id, scoreValue: 97, scoreStatus: .scored, classRank: 1, schoolRank: 2, expectedUpdatedAt: existingCell?.updatedAt))
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM student_score WHERE assessment_id = 'asm-math' AND student_id = ?", arguments: [studentA.id]), 1)
+            XCTAssertEqual(try repository.studentGradeHistory(studentID: studentA.id).first { $0.assessmentID == "asm-math" }?.scoreValue, 97)
+
+            // v8 identity: one participation per (exam, student).
+            XCTAssertThrowsError(try repository.database.executeSQLForTesting("""
+                INSERT INTO exam_participation (participation_id, exam_id, student_id, attendance, created_at, updated_at)
+                VALUES ('par_duplicate', 'exam-v8', '\(studentA.id)', 'full', '\(now)', '\(now)')
+                """))
+        }
+    }
+
+    /// Step 5: orphan exams with no assessments can be removed from the grade home.
+    func testDeleteEmptyExamRemovesOrphanExam() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            EMPTY-001,空考试学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+            let student = try XCTUnwrap(repository.listStudents(search: "EMPTY-001", className: nil).first)
+
+            let now = "2026-10-01T08:00:00Z"
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO exam (exam_id, class_id, title, exam_date, school_term, status, created_at, updated_at)
+                VALUES ('exam-empty', '\(schoolClass.id)', '空考试', '2026-10-01', '2026 秋', 'active', '\(now)', '\(now)')
+                """)
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO exam_participation (participation_id, exam_id, student_id, class_id_at_exam, attendance, created_at, updated_at)
+                VALUES ('par-empty', 'exam-empty', '\(student.id)', '\(schoolClass.id)', 'full', '\(now)', '\(now)')
+                """)
+            XCTAssertTrue(try repository.listExams(classID: schoolClass.id).contains { $0.id == "exam-empty" })
+
+            try repository.deleteExamIfEmpty(examID: "exam-empty")
+
+            XCTAssertFalse(try repository.listExams(classID: schoolClass.id).contains { $0.id == "exam-empty" })
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM exam WHERE exam_id = 'exam-empty'"), 0)
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM exam_participation WHERE exam_id = 'exam-empty'"), 0)
+            XCTAssertThrowsError(try repository.deleteExamIfEmpty(examID: "exam-empty")) { error in
+                XCTAssertEqual(error as? DatabaseError, .recordNotFound)
+            }
+        }
+    }
+
+    /// Step 5: an exam that still owns assessments must never be deleted.
+    func testDeleteExamWithAssessmentsIsRejected() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            NONEMPTY-001,有学科学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+
+            let now = "2026-10-01T08:00:00Z"
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO exam (exam_id, class_id, title, exam_date, school_term, status, created_at, updated_at)
+                VALUES ('exam-with-subject', '\(schoolClass.id)', '有学科考试', '2026-10-01', '2026 秋', 'active', '\(now)', '\(now)')
+                """)
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO assessment (assessment_id, class_id, title, subject, assessment_date, school_term, maximum_score, status, created_at, updated_at, exam_id, kind)
+                VALUES ('asm-existing', '\(schoolClass.id)', '数学', '数学', '2026-10-01', '2026 秋', 120, 'active', '\(now)', '\(now)', 'exam-with-subject', 'subject_score')
+                """)
+
+            XCTAssertThrowsError(try repository.deleteExamIfEmpty(examID: "exam-with-subject")) { error in
+                XCTAssertEqual(error as? DatabaseError, .invalidGradeEdit)
+            }
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM exam WHERE exam_id = 'exam-with-subject'"), 1)
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM assessment WHERE exam_id = 'exam-with-subject'"), 1)
+        }
+    }
+
+    /// Stage 1: A 型文件里的「未扫，不计排名」与「108，剔除」要全链路可用。
+    func testStage1UnscannedAndExcludedStatusesCommit() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            ST1-001,正常学生,初一（8）班
+            ST1-002,未扫学生,初一（8）班
+            ST1-003,剔除学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+
+            let workbook = rawWorkbook([
+                ["学号", "姓名", "数学"],
+                ["ST1-001", "正常学生", "95"],
+                ["ST1-002", "未扫学生", "未扫，不计排名"],
+                ["ST1-003", "剔除学生", "108，剔除"]
+            ], filename: "stage1-math.csv")
+            let selection = TableSelection(worksheetID: "csv-sheet-1", headerRows: 1...1, dataRows: 2...4)
+            let metadata = GradeExamMetadata(title: "阶段练习", assessmentDate: "2026-10-03", confirmedClassID: schoolClass.id, confirmedClassName: schoolClass.name)
+            let mapping = GradeImportPipeline().proposedMapping(for: selection, in: workbook, metadata: metadata)
+            let preview = try repository.previewGradeImport(proposal: GradeImportPipeline().inspect(workbook), mapping: mapping, manualSelections: [:])
+            let plan = try XCTUnwrap(preview.commitPlan, "未扫/剔除不应阻塞提交：\(preview.issues.map { $0.code })")
+            _ = try repository.commitGradeImport(plan)
+
+            let normal = try XCTUnwrap(repository.listStudents(search: "ST1-001", className: nil).first)
+            let unscanned = try XCTUnwrap(repository.listStudents(search: "ST1-002", className: nil).first)
+            let excluded = try XCTUnwrap(repository.listStudents(search: "ST1-003", className: nil).first)
+            XCTAssertEqual(try repository.studentGradeHistory(studentID: normal.id).first?.scoreValue, 95)
+            XCTAssertEqual(try repository.studentGradeHistory(studentID: unscanned.id).first?.scoreStatus, .unscanned)
+            XCTAssertNil(try repository.studentGradeHistory(studentID: unscanned.id).first?.scoreValue)
+            XCTAssertEqual(try repository.studentGradeHistory(studentID: excluded.id).first?.scoreStatus, .excluded)
+            XCTAssertNil(try repository.studentGradeHistory(studentID: excluded.id).first?.scoreValue)
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM student_score WHERE score_status = 'unscanned'"), 1)
+            XCTAssertEqual(try repository.database.rowCountForTesting("SELECT COUNT(*) FROM student_score WHERE score_status = 'excluded'"), 1)
+        }
+    }
+
+    /// v8: status and value can never disagree once the CHECK is in place.
+    func testV8ScoreStatusCheckRejectsValueAndStatusMismatch() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            CHK-001,校验学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+            let student = try XCTUnwrap(repository.listStudents(search: "CHK-001", className: nil).first)
+            let grades = try writeSyntheticCSV("""
+            学号,姓名,成绩
+            CHK-001,校验学生,90
+            """)
+            defer { try? FileManager.default.removeItem(at: grades) }
+            _ = try repository.commitGradeImport(repository.previewGradeImport(grades, classID: schoolClass.id, assessmentID: nil, assessmentTitle: "校验测验", assessmentDate: "2026-10-02", maximumScore: 100, mode: .create, strictMatching: false))
+
+            XCTAssertEqual(try repository.studentGradeHistory(studentID: student.id).count, 1)
+            XCTAssertThrowsError(try repository.database.executeSQLForTesting("UPDATE student_score SET score_value = NULL"))
+            XCTAssertThrowsError(try repository.database.executeSQLForTesting("UPDATE student_score SET score_status = 'absent'"))
+            XCTAssertEqual(try repository.studentGradeHistory(studentID: student.id).first?.scoreStatus, .scored)
         }
     }
 
@@ -1156,7 +1385,7 @@ final class TeacherWorkbenchTests: XCTestCase {
             let backup = try service.createBackup(destination: backupURL, password: "correct horse")
             XCTAssertEqual(backup.metadata.backupFormat, "classvault-backup")
             XCTAssertEqual(backup.metadata.formatVersion, 1)
-            XCTAssertEqual(backup.metadata.databaseSchemaVersion, 5)
+            XCTAssertEqual(backup.metadata.databaseSchemaVersion, 7)
             XCTAssertEqual(backup.metadata.content.modules, [.students, .contacts, .grades, .exams])
 
             let bytes = try Data(contentsOf: backupURL)
@@ -1247,6 +1476,296 @@ final class TeacherWorkbenchTests: XCTestCase {
         }
     }
 
+    func testGradeScoreCommentPersistsAndClears() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            CMT-001,评语学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+            let student = try XCTUnwrap(repository.listStudents(search: "CMT-001", className: nil).first)
+            let now = "2026-10-05T08:00:00Z"
+            try repository.database.executeSQLForTesting("""
+                INSERT INTO assessment (assessment_id, class_id, title, subject, assessment_date, school_term, maximum_score, status, created_at, updated_at, kind)
+                VALUES ('asm-comment', '\(schoolClass.id)', '评语测验', '数学', '2026-10-05', '2026 秋', 100, 'active', '\(now)', '\(now)', 'subject_score')
+                """)
+
+            func currentCell() throws -> GradebookCell {
+                let gradebook = try repository.classGradebook(classID: schoolClass.id)
+                return try XCTUnwrap(gradebook.students.first { $0.student.id == student.id }?.scores.first { $0.assessmentID == "asm-comment" })
+            }
+
+            try repository.saveGradeScore(GradeScoreEdit(
+                assessmentID: "asm-comment", studentID: student.id, scoreValue: 90, scoreStatus: .scored,
+                comment: "计算题失分", classRank: nil, schoolRank: nil, expectedUpdatedAt: nil
+            ))
+            var cell = try currentCell()
+            XCTAssertEqual(cell.comment, "计算题失分")
+
+            try repository.saveGradeScore(GradeScoreEdit(
+                assessmentID: "asm-comment", studentID: student.id, scoreValue: 90, scoreStatus: .scored,
+                comment: "", classRank: nil, schoolRank: nil, expectedUpdatedAt: cell.updatedAt
+            ))
+            cell = try currentCell()
+            XCTAssertNil(cell.comment)
+
+            try repository.saveGradeScore(GradeScoreEdit(
+                assessmentID: "asm-comment", studentID: student.id, scoreValue: 91, scoreStatus: .scored,
+                classRank: nil, schoolRank: nil, expectedUpdatedAt: cell.updatedAt
+            ))
+            cell = try currentCell()
+            XCTAssertNil(cell.comment)
+        }
+    }
+
+    func testGradeStatsBandsRatesAndBase() throws {
+        let stats = GradeStatsService.stats(scores: [98, 96, 60, 59, 30, 0], maximumScore: 100, passLine: 60, excellentLine: 85)
+        XCTAssertEqual(stats.base, 6)
+        XCTAssertEqual(try XCTUnwrap(stats.average), 343.0 / 6.0, accuracy: 0.001)
+        XCTAssertEqual(stats.highest, 98)
+        XCTAssertEqual(stats.lowest, 0)
+        XCTAssertEqual(try XCTUnwrap(stats.passRate), 3.0 / 6.0, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(stats.excellentRate), 2.0 / 6.0, accuracy: 0.0001)
+        XCTAssertEqual(stats.bands.count, 4)
+        XCTAssertEqual(stats.bands.reduce(0) { $0 + $1.count }, 6)
+        XCTAssertEqual(stats.bands.first { $0.id == "<60%" }?.count, 3)
+        XCTAssertEqual(stats.bands.first { $0.id == "60%–70%" }?.count, 1)
+        XCTAssertEqual(stats.bands.first { $0.id == "70%–85%" }?.count, 0)
+        XCTAssertEqual(stats.bands.first { $0.id == "≥85%" }?.count, 2)
+    }
+
+    func testGradeStatsEmptyAndMaximumScoreScaling() throws {
+        let empty = GradeStatsService.stats(scores: [], maximumScore: 100, passLine: 60, excellentLine: 85)
+        XCTAssertEqual(empty.base, 0)
+        XCTAssertNil(empty.average)
+        XCTAssertNil(empty.highest)
+        XCTAssertNil(empty.lowest)
+        XCTAssertNil(empty.passRate)
+        XCTAssertNil(empty.excellentRate)
+        XCTAssertEqual(empty.bands.count, 4)
+        XCTAssertTrue(empty.bands.allSatisfy { $0.count == 0 })
+
+        let assessment = AssessmentSummary(id: "asm-scale", classID: "class-1", title: "满分 150", maximumScore: 150)
+        let students = [
+            ClassGradebookStudent(
+                student: StudentSummary(id: "stu-a", name: "学生甲", className: "初一（8）班", studentNumber: "A-001"),
+                scores: [GradebookCell(assessmentID: "asm-scale", scoreValue: 90, scoreStatus: .scored)]
+            ),
+            ClassGradebookStudent(
+                student: StudentSummary(id: "stu-b", name: "学生乙", className: "初一（8）班", studentNumber: "A-002"),
+                scores: [GradebookCell(assessmentID: "asm-scale", scoreValue: nil, scoreStatus: .absent)]
+            )
+        ]
+        let scaled = GradeStatsService.stats(for: assessment, students: students)
+        XCTAssertEqual(scaled.base, 1)
+        XCTAssertEqual(try XCTUnwrap(scaled.passRate), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(scaled.excellentRate), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(scaled.bands.first { $0.id == "60%–70%" }?.count, 1)
+        XCTAssertEqual(scaled.bands.reduce(0) { $0 + $1.count }, 1)
+    }
+
+    func testAssessmentsFilteredByExamID() throws {
+        let gradebook = ClassGradebook(
+            schoolClass: SchoolClassSummary(id: "class-1", name: "初一（8）班"),
+            assessments: [
+                AssessmentSummary(id: "exam-1-语文", classID: "class-1", title: "语文", subject: "语文", examID: "exam-1"),
+                AssessmentSummary(id: "exam-1-数学", classID: "class-1", title: "数学", subject: "数学", examID: "exam-1"),
+                AssessmentSummary(id: "exam-2-语文", classID: "class-1", title: "语文", subject: "语文", examID: "exam-2"),
+                AssessmentSummary(id: "exam-2-数学", classID: "class-1", title: "数学", subject: "数学", examID: "exam-2")
+            ],
+            students: []
+        )
+
+        let filtered = GradeViewModel.assessments(in: gradebook, examID: "exam-1")
+        XCTAssertEqual(filtered.map(\.id), ["exam-1-语文", "exam-1-数学"])
+        XCTAssertTrue(GradeViewModel.assessments(in: gradebook, examID: "exam-missing").isEmpty)
+    }
+
+    func testTotalAssessmentLookup() throws {
+        let gradebook = ClassGradebook(
+            schoolClass: SchoolClassSummary(id: "class-1", name: "初一（8）班"),
+            assessments: [
+                AssessmentSummary(id: "subject-语文", classID: "class-1", title: "语文", subject: "语文", examID: "exam-1"),
+                AssessmentSummary(id: "total-1", classID: "class-1", title: "总分", examID: "exam-1", kind: .total),
+                AssessmentSummary(id: "subject-数学", classID: "class-1", title: "数学", subject: "数学", examID: "exam-1")
+            ],
+            students: []
+        )
+
+        XCTAssertEqual(GradeViewModel.totalAssessment(in: gradebook, examID: "exam-1")?.id, "total-1")
+        XCTAssertNil(GradeViewModel.totalAssessment(in: gradebook, examID: "exam-2"))
+    }
+
+    // MARK: - 总表排序
+
+    func testGradebookSortingDescendingPutsScoredFirstAndAbsentLast() {
+        let students = [
+            gradebookStudent(id: "sort-a1", name: "学生甲", score: 200),
+            gradebookStudent(id: "sort-b1", name: "学生乙", score: 180),
+            gradebookStudent(id: "sort-c1", name: "学生丙", score: nil, status: .absent)
+        ]
+
+        let sorted = GradeViewModel.sortedStudents(students, by: "asm-total", ascending: false)
+
+        XCTAssertEqual(sorted.map(\.student.id), ["sort-a1", "sort-b1", "sort-c1"])
+    }
+
+    func testGradebookSortingAscendingReversesScoredOrderButKeepsAbsentLast() {
+        let students = [
+            gradebookStudent(id: "sort-a2", name: "学生甲", score: 200),
+            gradebookStudent(id: "sort-b2", name: "学生乙", score: 180),
+            gradebookStudent(id: "sort-c2", name: "学生丙", score: nil, status: .absent)
+        ]
+
+        let sorted = GradeViewModel.sortedStudents(students, by: "asm-total", ascending: true)
+
+        XCTAssertEqual(sorted.map(\.student.id), ["sort-b2", "sort-a2", "sort-c2"])
+    }
+
+    func testGradebookSortingKeepsTieOrderStable() {
+        let students = [
+            gradebookStudent(id: "sort-a3", name: "学生甲", score: 180),
+            gradebookStudent(id: "sort-b3", name: "学生乙", score: 200),
+            gradebookStudent(id: "sort-c3", name: "学生丙", score: 180)
+        ]
+
+        let descending = GradeViewModel.sortedStudents(students, by: "asm-total", ascending: false)
+        XCTAssertEqual(descending.map(\.student.id), ["sort-b3", "sort-a3", "sort-c3"])
+
+        let ascending = GradeViewModel.sortedStudents(students, by: "asm-total", ascending: true)
+        XCTAssertEqual(ascending.map(\.student.id), ["sort-a3", "sort-c3", "sort-b3"])
+    }
+
+    // MARK: - 考试趋势
+
+    func testGradeTrendPointsSortByExamDateAndSkipExamsWithoutScores() {
+        let firstMath = AssessmentSummary(
+            id: "trend-math-1", classID: "class-1", title: "数学", subject: "数学",
+            assessmentDate: "2026-09-01", maximumScore: 100,
+            examID: "exam-1", examTitle: "第一次月考"
+        )
+        let secondMath = AssessmentSummary(
+            id: "trend-math-2", classID: "class-1", title: "数学", subject: "数学",
+            assessmentDate: "2026-10-01", maximumScore: 100,
+            examID: "exam-2", examTitle: "期中考试"
+        )
+        let emptyMath = AssessmentSummary(
+            id: "trend-math-3", classID: "class-1", title: "数学", subject: "数学",
+            assessmentDate: "2026-11-01", maximumScore: 100,
+            examID: "exam-3", examTitle: "第二次月考"
+        )
+        let english = AssessmentSummary(
+            id: "trend-english-1", classID: "class-1", title: "英语", subject: "英语",
+            assessmentDate: "2026-09-15", maximumScore: 100,
+            examID: "exam-4", examTitle: "英语测验"
+        )
+        // 总分项与数学共享 subject，用于验证趋势会排除 total。
+        let total = AssessmentSummary(
+            id: "trend-total-1", classID: "class-1", title: "总分", subject: "数学",
+            assessmentDate: "2026-09-20", maximumScore: 200,
+            examID: "exam-5", examTitle: "总分统计", kind: .total
+        )
+        let students = [
+            trendGradebookStudent(id: "trend-a", name: "学生甲", scores: [
+                ("trend-math-1", 90, nil), ("trend-math-2", 92, nil),
+                ("trend-english-1", 88, nil), ("trend-total-1", 180, nil)
+            ]),
+            trendGradebookStudent(id: "trend-b", name: "学生乙", scores: [
+                ("trend-math-1", 80, nil), ("trend-math-2", 88, nil),
+                ("trend-total-1", 170, nil)
+            ])
+        ]
+        let gradebook = ClassGradebook(
+            schoolClass: SchoolClassSummary(id: "class-1", name: "初一（8）班"),
+            assessments: [secondMath, emptyMath, total, english, firstMath],
+            students: students
+        )
+
+        let points = GradeTrendService.points(gradebook: gradebook, subject: "数学")
+
+        XCTAssertEqual(points.map(\.id), ["trend-math-1", "trend-math-2"])
+        XCTAssertEqual(points.map(\.examTitle), ["第一次月考", "期中考试"])
+        XCTAssertEqual(points[0].average, 85, accuracy: 0.001)
+        XCTAssertEqual(points[1].average, 90, accuracy: 0.001)
+        XCTAssertFalse(points.contains { $0.id == "trend-total-1" || $0.id == "trend-english-1" || $0.id == "trend-math-3" })
+    }
+
+    func testGradeTrendDeltasUseClassRankAndSkipStudentsWithoutRanks() {
+        let baseline = AssessmentSummary(
+            id: "delta-baseline", classID: "class-1", title: "数学", subject: "数学",
+            assessmentDate: "2026-09-01", maximumScore: 100,
+            examID: "exam-1", examTitle: "第一次月考"
+        )
+        let current = AssessmentSummary(
+            id: "delta-current", classID: "class-1", title: "数学", subject: "数学",
+            assessmentDate: "2026-10-01", maximumScore: 100,
+            examID: "exam-2", examTitle: "期中考试"
+        )
+        let students = [
+            trendGradebookStudent(id: "delta-a", name: "学生甲", scores: [
+                ("delta-baseline", 80, 3), ("delta-current", 95, 1)
+            ]),
+            trendGradebookStudent(id: "delta-b", name: "学生乙", scores: [
+                ("delta-baseline", 95, 1), ("delta-current", 80, 3)
+            ]),
+            // 基准缺名次
+            trendGradebookStudent(id: "delta-c", name: "学生丙", scores: [
+                ("delta-baseline", 90, nil), ("delta-current", 90, 2)
+            ]),
+            // 当前缺名次
+            trendGradebookStudent(id: "delta-d", name: "学生丁", scores: [
+                ("delta-baseline", 90, 2), ("delta-current", 90, nil)
+            ])
+        ]
+        let gradebook = ClassGradebook(
+            schoolClass: SchoolClassSummary(id: "class-1", name: "初一（8）班"),
+            assessments: [baseline, current],
+            students: students
+        )
+
+        let deltas = GradeTrendService.deltas(gradebook: gradebook, current: current, baseline: baseline)
+
+        XCTAssertEqual(deltas.map(\.id), ["delta-a", "delta-b"])
+        XCTAssertEqual(deltas.first { $0.id == "delta-a" }?.delta, 2)
+        XCTAssertEqual(deltas.first { $0.id == "delta-a" }?.currentRank, 1)
+        XCTAssertEqual(deltas.first { $0.id == "delta-b" }?.delta, -2)
+        XCTAssertEqual(deltas.first { $0.id == "delta-b" }?.currentRank, 3)
+        XCTAssertNil(deltas.first { $0.id == "delta-c" })
+        XCTAssertNil(deltas.first { $0.id == "delta-d" })
+    }
+
+    private func trendGradebookStudent(
+        id: String,
+        name: String,
+        scores: [(assessmentID: String, score: Double?, classRank: Int?)]
+    ) -> ClassGradebookStudent {
+        ClassGradebookStudent(
+            student: StudentSummary(id: id, name: name, className: "初一（8）班", studentNumber: id),
+            scores: scores.map { entry in
+                GradebookCell(
+                    assessmentID: entry.assessmentID,
+                    scoreValue: entry.score,
+                    scoreStatus: entry.score == nil ? .unscored : .scored,
+                    classRank: entry.classRank
+                )
+            }
+        )
+    }
+
+    private func gradebookStudent(
+        id: String,
+        name: String,
+        score: Double?,
+        status: ScoreStatus = .scored
+    ) -> ClassGradebookStudent {
+        ClassGradebookStudent(
+            student: StudentSummary(id: id, name: name, className: "初一（8）班", studentNumber: id),
+            scores: [GradebookCell(assessmentID: "asm-total", scoreValue: score, scoreStatus: status)]
+        )
+    }
+
     private func withDatabase(_ body: (EncryptedDatabaseService, URL) throws -> Void) throws {
         let url = temporaryDatabaseURL()
         do {
@@ -1259,13 +1778,13 @@ final class TeacherWorkbenchTests: XCTestCase {
         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
     }
 
-    private func rawWorkbook(_ rows: [[String]], filename: String) -> RawWorkbook {
+    private func rawWorkbook(_ rows: [[String]], filename: String, merges: [MergedCellRange] = []) -> RawWorkbook {
         let cells = rows.enumerated().flatMap { rowIndex, row in
             row.enumerated().compactMap { columnIndex, value in
                 value.isEmpty ? nil : RawCell(row: rowIndex + 1, column: columnIndex + 1, value: value)
             }
         }
-        return RawWorkbook(sourceFilename: filename, contentHash: "hash-\(filename)", worksheets: [RawWorksheet(id: "csv-sheet-1", displayName: filename, cells: cells)])
+        return RawWorkbook(sourceFilename: filename, contentHash: "hash-\(filename)", worksheets: [RawWorksheet(id: "csv-sheet-1", displayName: filename, cells: cells, mergedRanges: merges)])
     }
 
     private func mergedSubjectWorkbook() -> RawWorkbook {
@@ -1285,6 +1804,294 @@ final class TeacherWorkbenchTests: XCTestCase {
             MergedCellRange(firstRow: 2, firstColumn: 6, lastRow: 2, lastColumn: 8)
         ])
         return RawWorkbook(sourceFilename: "合并成绩.xlsx", contentHash: "merged-subject-hash", worksheets: [worksheet])
+    }
+
+    /// 班级名只差全角/半角括号或空格时，不能把整份成绩判成身份冲突。
+    func testGradeClassNamesTolerateWidthAndSpacingDifferences() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            CLS-001,班级学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+
+            let workbook = rawWorkbook([
+                ["学号", "姓名", "班级", "数学"],
+                ["CLS-001", "班级学生", "初一8班", "88"]
+            ], filename: "class-width.csv")
+            let selection = TableSelection(worksheetID: "csv-sheet-1", headerRows: 1...1, dataRows: 2...2)
+            let mapping = GradeImportPipeline().proposedMapping(for: selection, in: workbook, metadata: GradeExamMetadata(title: "班级名容错", confirmedClassID: schoolClass.id, confirmedClassName: schoolClass.name))
+            let preview = try repository.previewGradeImport(proposal: GradeImportPipeline().inspect(workbook), mapping: mapping, manualSelections: [:])
+            XCTAssertNil(preview.issues.first { $0.code == "class_mismatch" })
+            XCTAssertEqual(preview.resolvedRecords.count, 1)
+            _ = try repository.commitGradeImport(try XCTUnwrap(preview.commitPlan))
+        }
+    }
+
+    /// 名单里没有学号时，成绩表带学号也必须退回姓名匹配，而不是整行冲突。
+    func testGradeImportFallsBackToNameWhenRosterHasNoStudentNumbers() {
+        let workbook = rawWorkbook([
+            ["学号", "姓名", "数学"],
+            ["260801", "卞祎辰", "81"]
+        ], filename: "no-number-roster.csv")
+        let proposal = GradeImportPipeline().inspect(workbook)
+        let selection = TableSelection(worksheetID: "csv-sheet-1", headerRows: 1...1, dataRows: 2...2)
+        let metadata = GradeExamMetadata(title: "无学号名单", confirmedClassID: "c", confirmedClassName: "初一（8）班")
+        let mapping = GradeImportPipeline().proposedMapping(for: selection, in: workbook, metadata: metadata)
+        let students = [GradeStudentCandidate(id: "stu-1", studentNumber: nil, name: "卞祎辰")]
+        let preview = GradeImportPipeline().preview(proposal: proposal, mapping: mapping, students: students)
+        XCTAssertEqual(preview.resolvedRecords.map(\.studentID), ["stu-1"])
+        XCTAssertEqual(preview.resolvedRecords.first?.resolutionMethod, "exactName")
+        XCTAssertNotNil(preview.commitPlan)
+        XCTAssertFalse(preview.issues.contains { $0.code == "conflicting_identity" })
+    }
+
+    /// 真正的班级不一致只报一条全局提示，不再刷 49 条「身份信息不一致」。
+    func testGradeImportReportsOneClassMismatchInsteadOfPerRowConflicts() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            CLS-101,八班学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+
+            let workbook = rawWorkbook([
+                ["学号", "姓名", "班级", "数学"],
+                ["CLS-101", "八班学生", "初一（9）班", "90"]
+            ], filename: "wrong-class.csv")
+            let selection = TableSelection(worksheetID: "csv-sheet-1", headerRows: 1...1, dataRows: 2...2)
+            let mapping = GradeImportPipeline().proposedMapping(for: selection, in: workbook, metadata: GradeExamMetadata(title: "错班", confirmedClassID: schoolClass.id, confirmedClassName: schoolClass.name))
+            let preview = try repository.previewGradeImport(proposal: GradeImportPipeline().inspect(workbook), mapping: mapping, manualSelections: [:])
+            let mismatches = preview.issues.filter { $0.code == "class_mismatch" }
+            XCTAssertEqual(mismatches.count, 1)
+            XCTAssertTrue(mismatches[0].message.contains("初一（9）班"))
+            XCTAssertTrue(mismatches[0].message.contains("初一（8）班"))
+            XCTAssertTrue(preview.issues.filter { $0.code == "conflicting_identity" }.isEmpty)
+            XCTAssertNil(preview.commitPlan)
+            XCTAssertEqual(preview.excludedRecords.count, 1)
+        }
+    }
+
+    /// 真实导出常见格式：合并标题行 + 两级表头（科目 / 得分·校次·班次）。
+    /// 标题行不能被当成表头，第二级表头也不能被当成数据行。
+    func testMergedTitleAndTwoRowHeaderWithRankSubRow() throws {
+        let rows = [
+            ["七1班-全学科成绩汇总-2026-2027学年第一学期期中考试初一"],
+            ["序号", "准考证号", "班级", "姓名", "语文", "校次", "班次", "数学", "校次", "班次", "总分", "校次", "班次"],
+            ["", "", "", "", "得分", "校次", "班次", "得分", "校次", "班次", "得分", "校次", "班次"],
+            ["1", "13464852", "七1班", "郑思远", "101", "3", "1", "117", "12", "4", "433", "1", "1"],
+            ["2", "13464869", "七1班", "倪晨曦", "98", "26", "9", "120", "1", "1", "427", "2", "2"]
+        ]
+        let workbook = rawWorkbook(rows, filename: "文博-全科成绩汇总.xlsx", merges: [
+            MergedCellRange(firstRow: 1, firstColumn: 1, lastRow: 1, lastColumn: 13)
+        ])
+        let pipeline = GradeImportPipeline()
+        let proposal = pipeline.inspect(workbook)
+        let candidate = try XCTUnwrap(proposal.candidates.first)
+        XCTAssertEqual(candidate.selection.headerRows, 2...3)
+        XCTAssertEqual(candidate.selection.dataRows.lowerBound, 4)
+
+        let metadata = GradeExamMetadata(title: "期中", confirmedClassID: "c", confirmedClassName: "七1班")
+        let plan = pipeline.proposedMapping(for: candidate.selection, in: workbook, metadata: metadata)
+        XCTAssertEqual(Set(plan.scoreDefinitions.map(\.label)), Set(["语文", "数学", "总分"]))
+        XCTAssertEqual(plan.scoreDefinitions.first { $0.label == "总分" }?.kind, .total)
+
+        let columns = pipeline.columns(for: candidate.selection, in: workbook)
+        XCTAssertEqual(plan.columnRoles[columns[5].id], .subjectSchoolRank(subject: "语文"))
+        XCTAssertEqual(plan.columnRoles[columns[6].id], .subjectClassRank(subject: "语文"))
+        XCTAssertEqual(plan.columnRoles[columns[11].id], .schoolRank)
+        XCTAssertEqual(plan.columnRoles[columns[12].id], .classRank)
+
+        let students = [
+            GradeStudentCandidate(id: "s1", studentNumber: nil, name: "郑思远"),
+            GradeStudentCandidate(id: "s2", studentNumber: nil, name: "倪晨曦")
+        ]
+        let preview = pipeline.preview(proposal: proposal, mapping: plan, students: students)
+        XCTAssertEqual(preview.excludedRecords.count, 0, preview.issues.map(\.message).joined(separator: " / "))
+        XCTAssertEqual(preview.resolvedRecords.count, 6)
+        XCTAssertNotNil(preview.commitPlan)
+    }
+
+    /// 另一个真实格式：标题被导出软件复制到每一格，表头只有一行，
+    /// 名次列按「科目 | 校次 | 班次」横向排列，准考证号不是学号。
+    func testRepeatedTitleRowAndSingleHeaderWithRankColumns() throws {
+        let title = "全部学生成绩汇总--[行政班]2026-2027学年第一学期期中考试初一"
+        let rows = [
+            Array(repeating: title, count: 9),
+            ["准考证号", "班级", "姓名", "总分", "校次", "班次", "语文", "校次", "班次"],
+            ["13028653", "七年级18班", "王恬若", "456.5", "1", "1", "103.5", "10", "3"],
+            ["13033590", "七年级18班", "唐晨瑜", "452", "2", "1", "104", "5", "1"]
+        ]
+        let workbook = rawWorkbook(rows, filename: "新吴-成绩排名.xlsx")
+        let pipeline = GradeImportPipeline()
+        let proposal = pipeline.inspect(workbook)
+        let candidate = try XCTUnwrap(proposal.candidates.first)
+        XCTAssertEqual(candidate.selection.headerRows, 2...2)
+        XCTAssertEqual(candidate.selection.dataRows.lowerBound, 3)
+
+        let metadata = GradeExamMetadata(title: "期中", confirmedClassID: "c", confirmedClassName: "七年级18班")
+        let plan = pipeline.proposedMapping(for: candidate.selection, in: workbook, metadata: metadata)
+        XCTAssertEqual(Set(plan.scoreDefinitions.map(\.label)), Set(["总分", "语文"]))
+        let columns = pipeline.columns(for: candidate.selection, in: workbook)
+        XCTAssertEqual(plan.columnRoles[columns[0].id], .ignored)
+        XCTAssertEqual(plan.columnRoles[columns[4].id], .schoolRank)
+        XCTAssertEqual(plan.columnRoles[columns[5].id], .classRank)
+        XCTAssertEqual(plan.columnRoles[columns[7].id], .subjectSchoolRank(subject: "语文"))
+        XCTAssertEqual(plan.columnRoles[columns[8].id], .subjectClassRank(subject: "语文"))
+    }
+
+    /// 校表里包含全年级多个班时，只导入所选班级，其他班跳过但不阻断提交。
+    func testSchoolWideFileImportsOnlySelectedClass() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            SW-001,本班学生甲,七年级18班
+            SW-002,本班学生乙,七年级18班
+            SW-101,外班学生,七年级19班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first { $0.name == "七年级18班" })
+
+            let workbook = rawWorkbook([
+                ["准考证号", "班级", "姓名", "总分", "校次", "班次", "语文", "校次", "班次"],
+                ["1301", "七年级18班", "本班学生甲", "456.5", "1", "1", "103.5", "10", "3"],
+                ["1302", "七年级18班", "本班学生乙", "452", "2", "1", "104", "5", "1"],
+                ["1303", "七年级19班", "外班学生", "450", "3", "1", "102", "22", "5"]
+            ], filename: "school-wide.csv")
+            let proposal = GradeImportPipeline().inspect(workbook)
+            let selection = try XCTUnwrap(proposal.candidates.first?.selection)
+            let mapping = GradeImportPipeline().proposedMapping(for: selection, in: workbook, metadata: GradeExamMetadata(
+                title: "校期中", confirmedClassID: schoolClass.id, confirmedClassName: schoolClass.name
+            ))
+            let preview = try repository.previewGradeImport(proposal: proposal, mapping: mapping, manualSelections: [:])
+            let plan = try XCTUnwrap(preview.commitPlan, "混合班级不应阻断导入：\(preview.issues.map(\.message))")
+            XCTAssertEqual(Set(plan.scoreOperations.map(\.studentID)).count, 2)
+            XCTAssertEqual(preview.excludedRecords.filter { $0.reasonCode == "class_mismatch" }.count, 1)
+            XCTAssertEqual(preview.issues.first { $0.code == "class_mismatch" }?.severity, .warning)
+        }
+    }
+
+    /// 500 行以上的大表，末尾的说明行也要排除，不能当成一名缺少姓名的学生。
+    func testTrailingNoteRowBeyondSummaryScanWindowIsExcluded() throws {
+        var rows: [[String]] = [["学号", "姓名", "班级", "数学"]]
+        for index in 1...505 {
+            rows.append(["S-\(index)", "学生\(index)", "初一（8）班", "90"])
+        }
+        rows.append(["注：本次考试数据仅供参考", "", "", ""])
+        let workbook = rawWorkbook(rows, filename: "long-table.csv")
+        let proposal = GradeImportPipeline().inspect(workbook)
+        let candidate = try XCTUnwrap(proposal.candidates.first)
+        XCTAssertTrue(candidate.selection.excludedRows.contains(507), "末尾说明行应被排除：\(candidate.selection.excludedRows)")
+    }
+
+    /// 导出表常用「七8班 / 七年级8班」，名单里常写「初一（8）班」，两者必须能对上。
+    func testGradeClassNamesTolerateGradeLabelVariants() throws {
+        try withRepository { repository, _ in
+            let roster = try writeSyntheticCSV("""
+            学号,姓名,班级
+            GRD-001,年级学生,初一（8）班
+            """)
+            defer { try? FileManager.default.removeItem(at: roster) }
+            _ = try repository.commitImport(repository.previewImport(roster, strictMatching: false))
+            let schoolClass = try XCTUnwrap(repository.listClasses().first)
+
+            for className in ["七8班", "七年级8班", "初一8班"] {
+                let workbook = rawWorkbook([
+                    ["姓名", "班级", "数学"],
+                    ["年级学生", className, "90"]
+                ], filename: "grade-label.csv")
+                let proposal = GradeImportPipeline().inspect(workbook)
+                let selection = try XCTUnwrap(proposal.candidates.first?.selection)
+                let mapping = GradeImportPipeline().proposedMapping(for: selection, in: workbook, metadata: GradeExamMetadata(title: "年级名", confirmedClassID: schoolClass.id, confirmedClassName: schoolClass.name))
+                let preview = try repository.previewGradeImport(proposal: proposal, mapping: mapping, manualSelections: [:])
+                XCTAssertNil(preview.issues.first { $0.code == "class_mismatch" }, "\(className) 应视为同一班：\(preview.issues.map(\.message))")
+                XCTAssertNotNil(preview.commitPlan)
+            }
+        }
+    }
+
+    /// 用户确认过的布局能存下来并在同一表头下复用。
+    func testGradeImportLayoutProfileRoundTrip() throws {
+        let suite = "layout-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let workbook = rawWorkbook([
+            ["姓名", "班级", "语文", "校次", "班次", "数学", "校次", "班次"],
+            ["郑思远", "七1班", "101", "3", "1", "117", "12", "4"]
+        ], filename: "layout.csv")
+        let pipeline = GradeImportPipeline()
+        let selection = try XCTUnwrap(pipeline.inspect(workbook).candidates.first?.selection)
+        let columns = pipeline.columns(for: selection, in: workbook)
+        let metadata = GradeExamMetadata(title: "期中", confirmedClassID: "c", confirmedClassName: "七1班")
+        let plan = pipeline.proposedMapping(for: selection, in: workbook, metadata: metadata)
+
+        let store = GradeImportLayoutStore(defaults: defaults)
+        let profile = try XCTUnwrap(store.makeProfile(plan: plan, sheetName: "成绩", columns: columns))
+        store.save(profile)
+
+        let loaded = try XCTUnwrap(store.profile(for: profile.signature))
+        XCTAssertEqual(loaded.headerLabels, columns.map(\.displayLabel))
+        let applied = store.applying(loaded, to: plan)
+        XCTAssertEqual(applied.columnRoles, plan.columnRoles)
+        XCTAssertEqual(applied.scoreDefinitions.map(\.label).sorted(), ["数学", "语文"])
+        XCTAssertTrue(applied.columnConfidence?.values.allSatisfy { $0 == 1.0 } ?? false)
+
+        let changed = rawWorkbook([["姓名", "班级", "英语"], ["甲", "七1班", "90"]], filename: "layout.csv")
+        let changedColumns = pipeline.columns(for: try XCTUnwrap(pipeline.inspect(changed).candidates.first?.selection), in: changed)
+        XCTAssertNotEqual(GradeImportLayoutStore.signature(sheetName: "成绩", columns: changedColumns), profile.signature)
+    }
+
+    /// 只靠关键字组合推断出来的名次列，要在预览里明确提示核对。
+    func testLowConfidenceRankColumnIsFlaggedForReview() throws {
+        let workbook = rawWorkbook([
+            ["姓名", "班级", "班级中名次", "数学"],
+            ["郑思远", "七1班", "3", "101"]
+        ], filename: "low-confidence.csv")
+        let pipeline = GradeImportPipeline()
+        let proposal = pipeline.inspect(workbook)
+        let selection = try XCTUnwrap(proposal.candidates.first?.selection)
+        let columns = pipeline.columns(for: selection, in: workbook)
+        let metadata = GradeExamMetadata(title: "月考", confirmedClassID: "c", confirmedClassName: "七1班")
+        let plan = pipeline.proposedMapping(for: selection, in: workbook, metadata: metadata)
+        XCTAssertEqual(plan.columnConfidence?[columns[2].id], 0.7)
+        let preview = pipeline.preview(proposal: proposal, mapping: plan, students: [GradeStudentCandidate(id: "s1", studentNumber: nil, name: "郑思远")])
+        let warning = try XCTUnwrap(preview.issues.first { $0.code == "low_confidence_mapping" })
+        XCTAssertEqual(warning.severity, .warning)
+        XCTAssertTrue(warning.message.contains("班级中名次"))
+    }
+
+    /// 没有班级列的“简表”也要能导入：只按姓名匹配，名次列归到前一个科目。
+    func testWorksheetWithoutClassColumnStillMapsAndPreviews() throws {
+        let workbook = rawWorkbook([
+            ["七1班-全学科成绩简表"],
+            ["序号", "准考证号", "姓名", "语文", "校次", "班次", "数学", "校次", "班次"],
+            ["", "", "", "得分", "校次", "班次", "得分", "校次", "班次"],
+            ["1", "13464852", "郑思远", "101", "3", "1", "117", "12", "4"],
+            ["2", "13464869", "倪晨曦", "98", "26", "9", "120", "1", "1"]
+        ], filename: "简表.xlsx", merges: [MergedCellRange(firstRow: 1, firstColumn: 1, lastRow: 1, lastColumn: 9)])
+        let pipeline = GradeImportPipeline()
+        let proposal = pipeline.inspect(workbook)
+        let selection = try XCTUnwrap(proposal.candidates.first?.selection)
+        XCTAssertEqual(selection.headerRows, 2...3)
+        let metadata = GradeExamMetadata(title: "期中", confirmedClassID: "c", confirmedClassName: "初一（1）班")
+        let plan = pipeline.proposedMapping(for: selection, in: workbook, metadata: metadata)
+        XCTAssertNil(plan.columnRoles.values.first { if case .identity(.className) = $0 { return true } else { return false } })
+        let columns = pipeline.columns(for: selection, in: workbook)
+        XCTAssertEqual(plan.columnRoles[columns[4].id], .subjectSchoolRank(subject: "语文"))
+        XCTAssertEqual(plan.columnRoles[columns[5].id], .subjectClassRank(subject: "语文"))
+        let students = [
+            GradeStudentCandidate(id: "s1", studentNumber: nil, name: "郑思远"),
+            GradeStudentCandidate(id: "s2", studentNumber: nil, name: "倪晨曦")
+        ]
+        let preview = pipeline.preview(proposal: proposal, mapping: plan, students: students)
+        XCTAssertEqual(preview.resolvedRecords.count, 4)
+        XCTAssertNotNil(preview.commitPlan)
     }
 
     private func withRepository(_ body: (SQLiteStudentRepository, URL) throws -> Void) throws {

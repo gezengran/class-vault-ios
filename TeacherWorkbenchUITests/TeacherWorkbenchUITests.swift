@@ -6,7 +6,7 @@ final class TeacherWorkbenchUITests: XCTestCase {
         app.launchArguments = ["--ui-testing-demo-data", "--ui-testing-lock"]
         app.launch()
 
-        XCTAssertTrue(app.otherElements["lock-screen"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "lock-screen").firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["班匣"].exists)
         XCTAssertFalse(app.staticTexts["Synthetic Student"].exists)
         XCTAssertFalse(app.staticTexts["Synthetic Parent"].exists)
